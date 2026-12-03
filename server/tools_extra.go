@@ -121,7 +121,7 @@ func runSubAgent(ctx context.Context, tc *toolCtx, prompt string) (string, error
 	if !ok || prov.BaseURL == "" {
 		return "", fmt.Errorf("model %q (provider %q) 未配置或缺少 base_url", sel.Model, sel.Provider)
 	}
-	llm := NewLLMClient(prov.BaseURL, prov.APIKey, sel.Model)
+	llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, sel.Model, agentProxyURL(ws.config))
 	defs := filterToolDefs(buildToolDefs(sel.Model, false), subAgentTools)
 	if len(defs) == 0 {
 		return "", fmt.Errorf("no sub-agent tools available")
@@ -268,7 +268,7 @@ var toolAgenticFetch = toolDef{
 		if !ok || prov.BaseURL == "" {
 			return fmt.Sprintf("model %q (provider %q) 未配置或缺少 base_url", sel.Model, sel.Provider), true
 		}
-		llm := NewLLMClient(prov.BaseURL, prov.APIKey, sel.Model)
+		llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, sel.Model, agentProxyURL(tc.ws.config))
 		msgs := []LLMMessage{
 			{Role: "system", Content: "You extract information from fetched web content. Answer with only what the content supports; quote key lines. If the content does not answer the prompt, say so."},
 			{Role: "user", Content: prompt + "\n\n--- content ---\n" + truncateRunes(source, 40000)},

@@ -8,16 +8,24 @@
 - Tauri `beforeDevCommand` / `beforeBuildCommand` 自动运行该脚本，`bundle.externalBin` 将其打包为运行时 `admxAgent` 子进程。Rust 显式设置 `ADMAGENT_PIPE` 与 `ADMAGENT_GLOBAL_DATA`，HTTP API 和 SSE 仍通过既有本地 pipe/socket 代理；这不是官方预编译服务，也不是取消独立服务进程。
 - 回归：在 `server/` 执行 `go test ./... -count=1`；前端变更执行 `pnpm typecheck`。
 
+## 0.4.9 原版对齐基线
+
+- 当前源码 server 以 `adm-binaries/.../admAgent_0.4.9_Windows_x86_64/admAgent.exe`（`v0.4.9+dirty`，revision `690dd178`）为对齐目标；llama.cpp 部分排除。
+- 最新 82 步隔离 HTTP 差分为 `differences=0 order-only=4 whitelisted=2`；它只覆盖公开场景，不证明内部能力等价。详见 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md)。
+- 工具目录与 system prompt 模板由 0.4.9 fake LLM 抓包生成；单轮请求的完整 system content 在路径归一化后与原版 14,227 字符逐字符一致。8 轮两侧均为 27 个模型请求/26 个工具；原版 context 文件及 durable memory 数组顺序跨运行会变化，源码不假定其固定顺序。主请求包含 Rail 3 查询改写、todo reminder 与无工具 nudge。
+- `health`、`/v1/log/level`、`/v1/log/source`、workspace `config/reload` 已对齐；`write.overwrite`、`job_output.timeout_seconds`、`edit/multiedit` 读取守卫与 LLM 代理已接入。
+- 深层能力的对照、测试与剩余差异以 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md) §5 为准。
+
 ## 结构化日志与 `admAgent_logs`
 
-- 服务端日志位于 `%LOCALAPPDATA%\ADMX\adm-server.jsonl`（非 Windows：`~/.local/share/admx/adm-server.jsonl`）；绝对路径 `ADMAGENT_LOG_DIR` 可改目录。桌面启动自有 sidecar 时通过 `ADMAGENT_DESKTOP_LOG` 指定桌面 JSONL，`ADMAGENT_DEBUG_LOGGING=1` 初始化调试档位。
-- 日志均跨进程重启追加，单文件 20 MiB，轮转为 `.1`、`.2`。关闭调试只过滤 DEBUG/INFO，WARN/ERROR 继续写入；控制接口 `POST /v1/control` 的 `set_debug_logging` / `clear_logs` 即时生效。
-- `admAgent_logs` 支持 `source=server|desktop`（缺省 server）、`level`、`session_id`、`turn`，默认 200 行、上限 1000。桌面来源只读取 `ADMAGENT_DESKTOP_LOG` 指定的文件代次。
-- 服务端运行错误日志只记录错误类别，不记录错误正文；桌面 `agent_debug_log` 只接受类别/级别元数据。
+- 服务端日志路径为 `%LOCALAPPDATA%\\ADMX\\adm-server.jsonl`（非 Windows 为 `~/.local/share/admx/adm-server.jsonl`），绝对路径 `ADMAGENT_LOG_DIR` 可覆盖目录；桌面源路径由 `ADMAGENT_DESKTOP_LOG` 提供。日志跨重启追加，单文件 20 MiB，轮转 `.1/.2`，日志级别由 `/v1/log/level` 与 control 命令共同控制。
+- 原版 0.4.9 JSONL 的核心字段为 `boot/comp/evt/lvl/msg/origin/pid/proc/seq/src/ts/ts_ms/v`，请求/会话/轮次关联放在 `trace` 对象。源码日志模型可读写这些字段并保留额外事件字段；Agent turn 起止已用独立 `t_<uuid>` trace 写入。
+- `admAgent_logs` 支持事件名 exact/glob（只匹配 `evt`）、session/run/turn/workspace、level、since 和来源过滤；默认隐藏 raw/payload，panic 只输出摘要。默认 50 条、上限 100；详细边界与尚未逐事件对拍部分见 parity 文档 §5。
 
 ## 召回索引与手动摘要忙状态
 
 - 归档编号持久化于 `messages.recall_turn` 与 `recall_counters`；首次 recall 惰性读取压缩消息。相同绝对数据库路径与 session ID 的并发召回共享索引租约；读取失败不缓存，下次请求可重试；最后租约释放后移除索引正文。
+- active `recall(query)` 使用 strict overlap 与 live-summary 去重；混合中英文查询只在连续汉字片段内生成 bigram，避免中英边界伪命中。passive recall 以 strict 结果优先、无 strict hit 时回退 RRF，仍与原版 Rail 3 的弱相关回退结果不同；同一隔离 8 轮 fixture 的详细对拍见 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md) §5。
 - 归档、删除、撤销和 Store.Close 与召回加载通过写锁协调并使缓存失效；仍持有的旧租约可以完成读取，但不能摘除替代快照。旧数据库中已压缩且尚无编号的原始消息会按既有顺序补号；删除不回收历史编号，关闭再打开保持编号连续。
 - 会话列表的 `is_busy` 同时反映 Agent 运行和手动 summarize，供桌面工作区 SSE 空闲回收判断，避免摘要运行中被误判为空闲。
 
@@ -71,3 +79,4 @@
 - `TestJobWaitBudgetAndCompletionDuration`、`TestJobOutputWaitDefaultsToTrue`、`TestJobOutputTimeoutBounds`
 - `TestLSPRootForNestedGoModule`、`TestLSPRestartReopensDocuments`
 - `TestReasoningEffortRejectionIsNarrow`、`TestReasoningEffortFallbackOrder`、`TestReasoningEffortFallbackAndCacheAcrossClients`
+- `TestSystemPromptMatches049Template`、`TestPromptContextDirectoryOrderAndUTF8Bound`、`TestProjectMemoryCrossSessionSyncAndPause`、`TestRecallRRFStrictLiveSummaryAndPassiveEphemeral`

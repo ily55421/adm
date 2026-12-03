@@ -50,6 +50,16 @@ func newFakeLLM(turns []fakeTurn) *fakeLLM {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&probe)
+		if len(probe.Messages) > 0 && strings.HasPrefix(probe.Messages[len(probe.Messages)-1].Content, "You are helping a code assistant recall relevant past discussion") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl := w.(http.Flusher)
+			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"role":"assistant"}}]}`)
+			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"content":"parity query"}}]}`)
+			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			fl.Flush()
+			return
+		}
 		if len(probe.Messages) > 0 && probe.Messages[0].Role == "system" &&
 			strings.HasPrefix(probe.Messages[0].Content, "You will generate a short title") {
 			w.Header().Set("Content-Type", "text/event-stream")

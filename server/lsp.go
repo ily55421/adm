@@ -684,9 +684,6 @@ func pathEntries() []string {
 	parts := strings.Split(raw, string(os.PathListSeparator))
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if p == "" {
-			continue
-		}
 		out = append(out, p)
 	}
 	return out

@@ -1,20 +1,13 @@
 // Package server 是 admAgent 后端服务的内嵌还原实现（RESTORE）。
 //
 // 还原依据（证据链）：
-//   - 目标二进制：admAgent.exe v0.4.7（github.com/admAgent/admAgent，go1.26.4，
-//     SHA-256 21c5780a…，revision 66ee74b）。
-//   - pclntab 函数清单（40072 个符号）：internal/server 的 96 个 handler、
-//     internal/proto、internal/agent、internal/agent/tools、internal/pubsub、
-//     internal/db、internal/config 等包结构。
-//   - 二进制内嵌 goose 迁移 SQL（sessions/messages/files/read_files 全部 DDL）
-//     与真实工作区数据库（goose_db_version 10 条版本记录）逐列核对。
-//   - 对运行中的真实 server（v0.4.6）经命名管道的只读请求取证：
-//     /version /workspaces /agent /sessions /messages /skills /providers
-//     /permissions/skip /mcp/states /lsps /project/needs-init。
-//   - 仓库权威文档 doc/server-api.md（63 个端点）与 desktop 客户端调用面。
+//   - 目标二进制：admAgent.exe v0.4.9+dirty（github.com/admAgent/admAgent，go1.26.4，
+//     SHA-256 AAFFA5AB…，revision 690dd178）。
+//   - pclntab 函数清单、HTTP 路由、fake LLM 请求体与 82 步隔离实例差分。
+//   - 工具目录和系统提示词模板由 0.4.9 运行时抓包生成。
 //
-// 本包实现其中 GUI 桌面端实际依赖的子集，字段与错误语义按上述证据还原；
-// 未实现的能力在 doc/adm-server-embedded.md 中逐项登记。
+// 本包实现 ADMX 交付所需的 Agent 服务端；llama.cpp 本地模型部分明确排除。
+// 已对齐范围与剩余边界见 doc/adm-server-0.4.9-parity.md。
 package server
 
 import "encoding/json"
@@ -147,8 +140,8 @@ type ModelInfo struct {
 	OutputTokens           int64          `json:"output_tokens,omitempty"`
 	DefaultReasoningEffort string         `json:"default_reasoning_effort,omitempty"`
 	ReasoningLevels        []string       `json:"reasoning_levels,omitempty"`
-	SupportsImages         bool           `json:"supports_images"`
-	CanReason              bool           `json:"can_reason"`
+	SupportsImages         bool           `json:"supports_images,omitempty"`
+	CanReason              bool           `json:"can_reason,omitempty"`
 	Options                map[string]any `json:"options"`
 	ProviderOptions        map[string]any `json:"provider_options,omitempty"`
 }

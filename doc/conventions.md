@@ -46,8 +46,9 @@
 ## 结构化调试日志
 
 - 桌面端与源码服务端分别追加 JSONL：桌面 `<app data dir>/adm_api_debug.jsonl`，服务端 `%LOCALAPPDATA%\ADMX\adm-server.jsonl`（非 Windows 为 `~/.local/share/admx/adm-server.jsonl`；绝对路径环境变量 `ADMAGENT_LOG_DIR` 可覆盖服务端目录）。桌面启动时通过 `ADMAGENT_DESKTOP_LOG` 把桌面日志路径传给自有 sidecar。
-- 记录包含 `timestamp`、`source`、`level`、`component`、`message`，可选 `session_id`、`run_id`、`turn`。Rust UI IPC 只接收类别与级别，正文统一记为固定的 `UI event`；请求/响应正文和服务端错误正文不写入诊断日志，桌面导出还会按白名单重建记录并脱敏。
+- 桌面 `agent_debug_log` 仍只接受类别/级别元数据，Rust UI IPC 不接收正文；请求/响应正文不写桌面诊断日志，导出还按白名单重建并脱敏。
+- 源码 sidecar 以 0.4.9 形态读写 JSONL：`boot`、`comp`、`evt`、`lvl`、`msg`、`origin`、`pid`、`proc`、`seq`、`src`、`ts`、`ts_ms`、`v` 与可扩展事件字段；轮次/会话/请求关联放在 `trace`，不从 session ID 伪造 trace。
 - 两端日志跨重启追加；单文件 20 MiB 轮转，最多保留 `.1`、`.2` 两代。关闭调试只过滤 `DEBUG`/`INFO`，仍保留 `WARN`/`ERROR`，不清除历史。设置页清空操作即时清除两端日志与轮转代次。
 - 设置页提供打开桌面日志目录、打开服务端日志、清空全部日志及诊断 ZIP 导出。导出 ZIP 按 `desktop/`、`server/` 分开，仅包含校验后的 JSONL 白名单字段及 README；损坏行、正文扩展字段和凭据会跳过或脱敏。
-- 服务端 `admAgent_logs` 默认读取 server，可传 `source=desktop` 读取启动环境变量指定的桌面日志；支持 `level`、`session_id`、`turn` 筛选，响应行数默认 200、上限 1000。
+- 服务端 `admAgent_logs` 的 `evt` exact/glob 只匹配事件标识；支持 `since/level/session/run/turn/workspace/source`，默认当前会话，默认排除 raw/payload，panic 仅摘要。0.4.9 深层语义及未完成对拍项见 [adm-server-0.4.9-parity.md](adm-server-0.4.9-parity.md) §5。
 - 服务异常时优先对照桌面与 sidecar 的 JSONL 记录；未恢复的 Go panic 走 sidecar stderr/宿主进程通道，不假定存在独立 `admAgent.log` 或 `admAgent-panic.log` 文件。

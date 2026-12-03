@@ -20,16 +20,33 @@ const (
 	serverLogBackups  = 2
 	serverLogMaxLine  = 4096
 )
+const (
+	serverLogDebug = iota
+	serverLogInfo
+	serverLogWarn
+	serverLogError
+)
 
 type serverLogRecord struct {
-	Timestamp string `json:"timestamp"`
-	Source    string `json:"source"`
-	Level     string `json:"level"`
-	Component string `json:"component,omitempty"`
-	Message   string `json:"message"`
-	SessionID string `json:"session_id,omitempty"`
-	RunID     string `json:"run_id,omitempty"`
-	Turn      int    `json:"turn,omitempty"`
+	Boot        string         `json:"boot,omitempty"`
+	Component   string         `json:"comp,omitempty"`
+	Event       string         `json:"evt,omitempty"`
+	Level       string         `json:"lvl,omitempty"`
+	Message     string         `json:"msg,omitempty"`
+	Origin      string         `json:"origin,omitempty"`
+	PID         int            `json:"pid,omitempty"`
+	Process     string         `json:"proc,omitempty"`
+	Sequence    uint64         `json:"seq,omitempty"`
+	Source      string         `json:"src,omitempty"`
+	Timestamp   string         `json:"ts,omitempty"`
+	TimestampMS int64          `json:"ts_ms,omitempty"`
+	Schema      int            `json:"schema,omitempty"`
+	Version     int            `json:"v,omitempty"`
+	Trace       map[string]any `json:"trace,omitempty"`
+	Fields      map[string]any `json:"-"`
+	SessionID   string         `json:"-"`
+	RunID       string         `json:"-"`
+	Turn        int            `json:"-"`
 }
 
 type rotatingJSONLog struct {
@@ -40,15 +57,65 @@ type rotatingJSONLog struct {
 }
 
 var (
+	serverLogBootID    = randUUID()
+	serverLogSequence  atomic.Uint64
 	serverLogMu        sync.Mutex
 	serverLogSink      *rotatingJSONLog
 	serverLogRef       *log.Logger
-	serverDebugEnabled atomic.Bool
+	serverLogLevel     atomic.Int32
+	desktopLogMu       sync.Mutex
+	desktopLogOverride string
 	secretPattern      = regexp.MustCompile(`(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)(\s*[=:]\s*|\s+)(bearer\s+)?([^\s,;]+)|\bsk-[A-Za-z0-9_-]{12,}`)
 )
 
 func init() {
-	serverDebugEnabled.Store(os.Getenv("ADMAGENT_DEBUG_LOGGING") == "1")
+	level := int32(serverLogInfo)
+	if os.Getenv("ADMAGENT_DEBUG_LOGGING") == "1" {
+		level = serverLogDebug
+	}
+	serverLogLevel.Store(level)
+}
+
+func setServerLogLevel(level string) bool {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "DEBUG":
+		serverLogLevel.Store(serverLogDebug)
+	case "INFO":
+		serverLogLevel.Store(serverLogInfo)
+	case "WARN":
+		serverLogLevel.Store(serverLogWarn)
+	case "ERROR":
+		serverLogLevel.Store(serverLogError)
+	default:
+		return false
+	}
+	return true
+}
+
+func currentServerLogLevel() string {
+	switch serverLogLevel.Load() {
+	case serverLogDebug:
+		return "DEBUG"
+	case serverLogWarn:
+		return "WARN"
+	case serverLogError:
+		return "ERROR"
+	default:
+		return "INFO"
+	}
+}
+
+func serverLogRank(level string) int {
+	switch level {
+	case "DEBUG":
+		return serverLogDebug
+	case "WARN":
+		return serverLogWarn
+	case "ERROR":
+		return serverLogError
+	default:
+		return serverLogInfo
+	}
 }
 
 // ServerLogPath 返回源码 Agent server 的 JSONL 日志路径。
@@ -70,11 +137,31 @@ func ServerLogPaths() []string {
 
 // DesktopLogPaths 返回桌面端 JSONL 日志路径，按最旧代到当前代排列。
 func DesktopLogPaths() []string {
-	path := os.Getenv("ADMAGENT_DESKTOP_LOG")
+	desktopLogMu.Lock()
+	path := desktopLogOverride
+	desktopLogMu.Unlock()
+	if path == "" {
+		path = os.Getenv("ADMAGENT_DESKTOP_LOG")
+	}
 	if path == "" {
 		return nil
 	}
 	return []string{path + ".2", path + ".1", path}
+}
+
+func setDesktopLogPath(path string) {
+	desktopLogMu.Lock()
+	desktopLogOverride = path
+	desktopLogMu.Unlock()
+}
+
+func currentDesktopLogPath() string {
+	desktopLogMu.Lock()
+	defer desktopLogMu.Unlock()
+	if desktopLogOverride != "" {
+		return desktopLogOverride
+	}
+	return os.Getenv("ADMAGENT_DESKTOP_LOG")
 }
 
 func openRotatingJSONLog(path string) (*rotatingJSONLog, error) {
@@ -126,7 +213,7 @@ func (w *rotatingJSONLog) writeRecordLocked(record serverLogRecord) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	if !serverDebugEnabled.Load() && record.Level != "WARN" && record.Level != "ERROR" {
+	if serverLogRank(record.Level) < int(serverLogLevel.Load()) {
 		return len(data), nil
 	}
 	data = append(data, '\n')
@@ -175,6 +262,14 @@ func parseServerLogLine(line string) serverLogRecord {
 			message = line[i+2:]
 		}
 	}
+	messageWords := strings.Fields(message)
+	cleanWords := messageWords[:0]
+	for _, word := range messageWords {
+		if !strings.Contains(word, "=") {
+			cleanWords = append(cleanWords, word)
+		}
+	}
+	message = strings.Join(cleanWords, " ")
 	message = secretPattern.ReplaceAllStringFunc(message, func(match string) string {
 		if strings.HasPrefix(strings.ToLower(match), "sk-") {
 			return "[REDACTED]"
@@ -187,19 +282,48 @@ func parseServerLogLine(line string) serverLogRecord {
 	if len(message) > serverLogMaxLine {
 		message = message[:serverLogMaxLine] + "…[truncated]"
 	}
-	record := serverLogRecord{Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Source: "server", Level: level, Component: component, Message: message}
+	now := time.Now()
+	record := serverLogRecord{
+		Boot: serverLogBootID, Component: component, Event: "log.message", Level: level, Message: message,
+		Origin: "server", PID: os.Getpid(), Process: "admAgent-server", Sequence: serverLogSequence.Add(1),
+		Timestamp: now.Format(time.RFC3339Nano), TimestampMS: now.UnixMilli(), Schema: 1, Version: 1,
+		Trace: map[string]any{}, Fields: map[string]any{},
+	}
 	for _, token := range strings.Fields(line) {
 		parts := strings.SplitN(token, "=", 2)
 		if len(parts) != 2 {
 			continue
 		}
-		switch parts[0] {
+		key := strings.TrimSpace(parts[0])
+		value := strings.Trim(parts[1], "\"',")
+		if secretPattern.MatchString(token) {
+			continue
+		}
+		switch key {
 		case "session", "session_id":
-			record.SessionID = strings.Trim(parts[1], "\"',")
+			record.SessionID = value
+			record.Trace["session"] = value
 		case "run", "run_id":
-			record.RunID = strings.Trim(parts[1], "\"',")
+			record.RunID = value
+			record.Trace["run"] = value
 		case "step", "turn":
-			fmt.Sscanf(parts[1], "%d", &record.Turn)
+			if _, err := fmt.Sscanf(value, "%d", &record.Turn); err == nil && record.Turn != 0 {
+				record.Trace["turn"] = record.Turn
+			} else {
+				record.Trace["turn"] = value
+			}
+		case "evt":
+			record.Event = value
+		case "src":
+			record.Source = value
+		case "comp", "component":
+			record.Component = value
+		case "lvl", "level":
+			record.Level = strings.ToUpper(value)
+		case "msg", "message":
+			record.Message = value
+		default:
+			record.Fields[key] = value
 		}
 	}
 	return record
@@ -273,7 +397,13 @@ func readServerLogRecords(paths []string, max int, source, level, sessionID stri
 			if json.Unmarshal(scanner.Bytes(), &record) != nil {
 				continue
 			}
-			if (source != "" && !strings.EqualFold(record.Source, source)) || (level != "" && !strings.EqualFold(record.Level, level)) || (sessionID != "" && record.SessionID != sessionID) || (turn > 0 && record.Turn != turn) {
+			recordTurn := record.Turn
+			if recordTurn == 0 {
+				_, _ = fmt.Sscanf(record.traceString("turn"), "%d", &recordTurn)
+			}
+			if (source != "" && !strings.EqualFold(record.originName(), source) && !strings.EqualFold(record.Source, source)) ||
+				(level != "" && !strings.EqualFold(record.Level, level)) ||
+				(sessionID != "" && record.SessionID != sessionID) || (turn > 0 && recordTurn != turn) {
 				continue
 			}
 			ring[next] = record

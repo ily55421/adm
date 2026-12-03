@@ -21,7 +21,7 @@ import (
 const maxRequestBodyBytes = 128 << 20
 
 // ServerVersion 是内嵌 server 的版本标识。
-const ServerVersion = "0.4.7-admx.1"
+const ServerVersion = "0.4.9-admx.1"
 
 // Server 是内嵌 admAgent server（对应 internal/server.Server）。
 type Server struct {
@@ -32,6 +32,8 @@ type Server struct {
 	httpSrv    *http.Server
 	stopping   bool
 	logOnce    map[string]bool
+	bootID     string
+	procToken  string
 	lspMu      sync.Mutex
 	lspPlans   map[string]*lspPlan
 	lspJobs    map[string]*lspJob
@@ -71,11 +73,14 @@ type workspace struct {
 func NewServer() *Server {
 	migrateLegacyGlobal()
 	EnsureDefaultConfig()
+	procToken := sha256.Sum256([]byte(randUUID()))
 	return &Server{
 		workspaces: map[string]*workspace{},
 		lspPlans:   map[string]*lspPlan{},
 		lspJobs:    map[string]*lspJob{},
 		logOnce:    map[string]bool{},
+		bootID:     randUUID(),
+		procToken:  hex.EncodeToString(procToken[:16]),
 	}
 }
 
@@ -332,8 +337,9 @@ func (s *Server) installHandler(mux *http.ServeMux) {
 	g("/v1/version", s.handleGetVersion)
 	g("/v1/config", s.handleGetGlobalConfig)
 	g("/v1/control", s.handlePostControl)
+	g("/v1/log/level", s.handlePostLogLevel)
+	g("/v1/log/source", s.handlePostLogSource)
 	g("/v1/clients/", s.handleDeleteClient)
-
 	// managed LSP（catalog / doctor / install / fix / uninstall / jobs）
 	g("/v1/lsp/", s.routeManagedLSP)
 
@@ -428,6 +434,8 @@ func (s *Server) routeWorkspaceSub(w http.ResponseWriter, r *http.Request) {
 			s.handleConfigCompact(w, r, ws)
 		case "provider-key":
 			s.handleConfigProviderKey(w, r, ws)
+		case "reload":
+			s.handleConfigReload(w, r, ws)
 		default:
 			jsonError(w, http.StatusNotFound, "unknown config endpoint")
 		}
@@ -475,7 +483,68 @@ func (s *Server) routeWorkspaceSub(w http.ResponseWriter, r *http.Request) {
 // ===== 1. 系统接口 =====
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
+	jsonEncode(w, http.StatusOK, struct {
+		Boot           string `json:"boot"`
+		DesktopLog     string `json:"desktop_log"`
+		LogFile        string `json:"log_file"`
+		LogLevel       string `json:"log_level"`
+		PayloadEnabled bool   `json:"payload_enabled"`
+		PID            int    `json:"pid"`
+		ProcStartToken string `json:"proc_start_token"`
+		Role           string `json:"role"`
+		SchemaVersion  int    `json:"schema_version"`
+		WriterHealth   struct {
+			Dropped int  `json:"dropped"`
+			Errors  int  `json:"errors"`
+			Healthy bool `json:"healthy"`
+		} `json:"writer_health"`
+	}{
+		Boot: s.bootID, DesktopLog: currentDesktopLogPath(), LogFile: ServerLogPath(),
+		LogLevel: currentServerLogLevel(), PID: os.Getpid(), ProcStartToken: s.procToken,
+		Role: "server", SchemaVersion: 1,
+		WriterHealth: struct {
+			Dropped int  `json:"dropped"`
+			Errors  int  `json:"errors"`
+			Healthy bool `json:"healthy"`
+		}{Healthy: true},
+	})
+}
+
+func (s *Server) handlePostLogLevel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Level string `json:"level"`
+	}
+	if !decodeJSON(w, r, &body) || !setServerLogLevel(body.Level) {
+		jsonError(w, http.StatusBadRequest, "invalid level")
+		return
+	}
+	jsonEncode(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePostLogSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		DesktopLog string `json:"desktop_log"`
+		Boot       string `json:"boot"`
+		Schema     int    `json:"schema"`
+	}
+	if !decodeJSON(w, r, &body) {
+		jsonError(w, http.StatusBadRequest, "invalid desktop log source")
+		return
+	}
+	if body.Schema != 1 || filepath.Base(filepath.Clean(body.DesktopLog)) != "adm-desktop.jsonl" {
+		jsonError(w, http.StatusBadRequest, "invalid desktop log source")
+		return
+	}
+	setDesktopLogPath(body.DesktopLog)
+	jsonEncode(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleGetVersion(w http.ResponseWriter, r *http.Request) {
@@ -504,6 +573,16 @@ func (s *Server) handleGetGlobalConfig(w http.ResponseWriter, r *http.Request) {
 	jsonEncode(w, http.StatusOK, newOrderedObject(configKeyOrder, cfg))
 }
 
+func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request, ws *workspace) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ws.config = NewConfigStore(ws.Path)
+	ws.agent.Update()
+	ws.broker.Publish("config_changed", "updated", ConfigChanged{WorkspaceID: ws.id})
+	w.WriteHeader(http.StatusOK)
+}
 func (s *Server) handlePostControl(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Command      string `json:"command"`
@@ -518,7 +597,11 @@ func (s *Server) handlePostControl(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, "debug_logging is required")
 			return
 		}
-		serverDebugEnabled.Store(*body.DebugLogging)
+		if *body.DebugLogging {
+			setServerLogLevel("DEBUG")
+		} else {
+			setServerLogLevel("INFO")
+		}
 		w.WriteHeader(http.StatusOK)
 	case "clear_logs":
 		if err := clearServerLogs(); err != nil {
@@ -540,6 +623,7 @@ func (s *Server) handlePostControl(w http.ResponseWriter, r *http.Request) {
 	default:
 		jsonError(w, http.StatusBadRequest, "unknown command: "+body.Command)
 	}
+
 }
 func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {

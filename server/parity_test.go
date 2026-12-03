@@ -40,10 +40,12 @@ var (
 	reUUID        = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	reUnix        = regexp.MustCompile(`\b1[6-9][0-9]{8}\b`)
 	rePID         = regexp.MustCompile(`"pid":\s*[0-9]+`)
-	reVersion     = regexp.MustCompile(`"version":"0\.4\.7[^"]*"`)
+	reVersion     = regexp.MustCompile(`"version":"0\.4\.[0-9]+[^"]*"`)
 	rePlanID      = regexp.MustCompile(`"plan_id":"lsp-plan-[0-9T.]+` + `"`)
 	reExpires     = regexp.MustCompile(`"expires_at":"[^"]+"`)
 	reConnectedAt = regexp.MustCompile(`"connected_at":"2[0-9]{3}-[^"]*"`)
+	reProcToken   = regexp.MustCompile(`"proc_start_token":"[0-9a-f]{32}"`)
+	reLogFile     = regexp.MustCompile(`"log_file":"[^"]*"`)
 )
 
 type parityClient struct {
@@ -67,8 +69,11 @@ func (c *parityClient) norm(s string) string {
 		s = strings.ReplaceAll(s, `\\`+ext, `<data>`)
 		s = strings.ReplaceAll(s, ext, `<data>`)
 	}
-	// 服务端版本串属身份字段（内嵌为 0.4.7-admx.N），归一化后再比
-	s = reVersion.ReplaceAllString(s, `"version":"0.4.7-<build>"`)
+	// 服务端版本串属身份字段（内嵌为 0.4.9-admx.N），归一化后再比
+	s = reVersion.ReplaceAllString(s, `"version":"0.4.<minor>-<build>"`)
+	// 进程启动 token 与日志路径是运行环境信息，保留字段形态但不比较具体值
+	s = reProcToken.ReplaceAllString(s, `"proc_start_token":"<proc_start_token>"`)
+	s = reLogFile.ReplaceAllString(s, `"log_file":"<log_file>"`)
 	// 计划 id / 过期时间每次请求都变，只校验形态
 	s = rePlanID.ReplaceAllString(s, `"plan_id":"<plan_id>"`)
 	s = reExpires.ReplaceAllString(s, `"expires_at":"<ts>"`)
@@ -186,6 +191,15 @@ func TestParityCapture(t *testing.T) {
 
 	c.rec("health", "GET", "/v1/health", nil)
 	c.rec("version", "GET", "/v1/version", nil)
+	c.rec("log_level_get", "GET", "/v1/log/level", nil)
+	c.rec("log_level_empty", "POST", "/v1/log/level", struct{}{})
+	c.rec("log_level_invalid", "POST", "/v1/log/level", map[string]string{"level": "invalid"})
+	c.rec("log_level_debug", "POST", "/v1/log/level", map[string]string{"level": "DEBUG"})
+	c.rec("log_level_info", "POST", "/v1/log/level", map[string]string{"level": "INFO"})
+	c.rec("log_source_get", "GET", "/v1/log/source", nil)
+	c.rec("log_source_empty", "POST", "/v1/log/source", struct{}{})
+	c.rec("log_source_invalid", "POST", "/v1/log/source", map[string]any{"desktop_log": "server", "boot": "parity", "schema": 1})
+	c.rec("log_source_valid", "POST", "/v1/log/source", map[string]any{"desktop_log": filepath.Join(wsRoot, "adm-desktop.jsonl"), "boot": "parity", "schema": 1})
 	c.rec("config", "GET", "/v1/config", nil)
 	c.rec("models", "GET", "/v1/models", nil)
 	c.rec("models_status", "GET", "/v1/models/status", nil)
@@ -222,6 +236,7 @@ func TestParityCapture(t *testing.T) {
 
 	c.rec("workspaces_list", "GET", "/v1/workspaces", nil)
 	c.rec("workspace_get", "GET", ws, nil)
+	c.rec("config_reload", "POST", ws+"/config/reload", struct{}{})
 	c.rec("providers", "GET", ws+"/providers", nil)
 	c.rec("skills", "GET", ws+"/skills", nil)
 	c.rec("skills_reload", "POST", ws+"/skills/reload", struct{}{})

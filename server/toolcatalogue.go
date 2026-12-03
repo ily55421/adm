@@ -1,7 +1,6 @@
 package server
 
-// 工具目录（Stage 6）：name / description / parameters 逐字取自原版注册时的请求体
-// （隔离实例 + 假 LLM 抓 `/chat/completions` 的 tools 数组），只有模型名做了占位符替换。
+// 工具目录（0.4.9）：name / description / parameters 取自隔离实例的假 LLM 主请求。
 // 行为实现在 tools.go / tools_extra.go，按名称绑定；目录本身决定顺序、描述与 schema。
 
 import (
@@ -11,7 +10,7 @@ import (
 	"sync"
 )
 
-// toolcatalogue.json 是原版 26 个工具的原样清单。
+// toolcatalogue.json 是原版 0.4.9 的 26 个工具清单。
 //
 //go:embed toolcatalogue.json
 var toolCatalogueJSON []byte
@@ -79,7 +78,7 @@ func bindCatalogue(d toolDef, model string) toolDef {
 }
 
 // prefixBudgetTokens 是原版的固定请求前缀预算（system prompt + 工具 schema）。
-// 取自原版日志字段 budget_tokens=9400。
+// 0.4.9 同场景实测前缀约 9927 tokens，仍保持 9400 预算并记录告警。
 const prefixBudgetTokens = 9400
 
 // toolSchemaTokens 估算工具目录的 token 开销（名字 + 描述 + 参数 schema）。

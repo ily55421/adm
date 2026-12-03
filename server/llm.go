@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,17 @@ func NewLLMClient(baseURL, apiKey, model string) *LLMClient {
 			},
 		},
 	}
+}
+
+// NewLLMClientWithProxy 在保留连接池配置的同时应用工作区代理。
+func NewLLMClientWithProxy(baseURL, apiKey, model, proxyURL string) *LLMClient {
+	client := NewLLMClient(baseURL, apiKey, model)
+	if transport, ok := client.hc.Transport.(*http.Transport); ok {
+		if parsed, err := url.Parse(proxyURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			transport.Proxy = http.ProxyURL(parsed)
+		}
+	}
+	return client
 }
 
 type LLMOptions struct {
@@ -311,12 +323,6 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 							d.Reasoning = ch.Delta.Reasoning
 						}
 						d.Content = ch.Delta.Content
-						for _, tc := range ch.Delta.ToolCalls {
-							d.ToolIndex = tc.Index
-							d.ToolID = tc.ID
-							d.ToolName = tc.Function.Name
-							d.ToolArgs = tc.Function.Arguments
-						}
 						if chunk.Usage != nil {
 							d.HasUsage = true
 							d.PromptTokens = chunk.Usage.PromptTokens
@@ -324,8 +330,28 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 							promptTok = chunk.Usage.PromptTokens
 							completionTok = chunk.Usage.CompletionTokens
 						}
-						if err := fn(d); err != nil {
-							return promptTok, completionTok, err
+						if len(ch.Delta.ToolCalls) == 0 {
+							if err := fn(d); err != nil {
+								return promptTok, completionTok, err
+							}
+							continue
+						}
+						if d.Content != "" || d.Reasoning != "" {
+							if err := fn(d); err != nil {
+								return promptTok, completionTok, err
+							}
+						}
+						for i, tc := range ch.Delta.ToolCalls {
+							td := StreamDelta{ToolIndex: tc.Index, ToolID: tc.ID, ToolName: tc.Function.Name, ToolArgs: tc.Function.Arguments}
+							if i == len(ch.Delta.ToolCalls)-1 {
+								td.FinishReason = d.FinishReason
+								td.HasUsage = d.HasUsage
+								td.PromptTokens = d.PromptTokens
+								td.CompletionTokens = d.CompletionTokens
+							}
+							if err := fn(td); err != nil {
+								return promptTok, completionTok, err
+							}
 						}
 					}
 				}

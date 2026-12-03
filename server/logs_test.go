@@ -32,8 +32,8 @@ func TestRotatingJSONLogAppendsValidJSONLAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverDebugEnabled.Store(true)
-	t.Cleanup(func() { serverDebugEnabled.Store(false) })
+	serverLogLevel.Store(serverLogDebug)
+	t.Cleanup(func() { serverLogLevel.Store(serverLogInfo) })
 	for _, line := range []string{
 		"INFO run complete session=s1 step=1",
 		"WARN timeout session=s1 step=2",
@@ -67,8 +67,8 @@ func TestRotatingJSONLogAppendsValidJSONLAndFilters(t *testing.T) {
 
 func TestDesktopLogsAreQueryableBySource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "desktop.jsonl")
-	serverDebugEnabled.Store(true)
-	t.Cleanup(func() { serverDebugEnabled.Store(false) })
+	serverLogLevel.Store(serverLogDebug)
+	t.Cleanup(func() { serverLogLevel.Store(serverLogInfo) })
 	data, err := json.Marshal(serverLogRecord{Timestamp: "2026-01-01T00:00:00Z", Source: "desktop", Level: "WARN", Component: "ui", Message: "[PERF] UI event", SessionID: "s1", Turn: 4})
 	if err != nil {
 		t.Fatal(err)
@@ -89,8 +89,8 @@ func TestRotatingJSONLogKeepsOneRecordPerLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverDebugEnabled.Store(true)
-	t.Cleanup(func() { serverDebugEnabled.Store(false) })
+	serverLogLevel.Store(serverLogDebug)
+	t.Cleanup(func() { serverLogLevel.Store(serverLogInfo) })
 	_, _ = writer.Write([]byte("INFO first\n"))
 	_, _ = writer.Write([]byte("INFO second\n"))
 	_ = writer.file.Close()
@@ -109,8 +109,8 @@ func TestServerLogKeepsWarningsWhenDebugDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverDebugEnabled.Store(false)
-	t.Cleanup(func() { serverDebugEnabled.Store(false); _ = writer.file.Close() })
+	serverLogLevel.Store(serverLogWarn)
+	t.Cleanup(func() { serverLogLevel.Store(serverLogInfo); _ = writer.file.Close() })
 	_, _ = writer.Write([]byte("INFO hidden\n"))
 	_, _ = writer.Write([]byte("WARN timeout visible\n"))
 	data, err := os.ReadFile(path)
@@ -131,9 +131,9 @@ func TestRotatingJSONLogRetainsTwoBackupGenerations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverDebugEnabled.Store(true)
+	serverLogLevel.Store(serverLogDebug)
 	t.Cleanup(func() {
-		serverDebugEnabled.Store(false)
+		serverLogLevel.Store(serverLogInfo)
 		if writer.file != nil {
 			_ = writer.file.Close()
 		}

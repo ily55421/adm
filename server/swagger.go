@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"embed"
 	"io/fs"
 	"net/http"
@@ -58,6 +59,11 @@ func (s *Server) serveSwagger(w http.ResponseWriter, r *http.Request) {
 		ct = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", ct)
+	if name == "index.html" {
+		// 原版模板在这两处保留行尾空格；源文件保持无尾随空白，响应时注入。
+		data = bytes.ReplaceAll(data, []byte("window.onload = function() {\n\n"), []byte("window.onload = function() {\n  \n"))
+		data = bytes.ReplaceAll(data, []byte("defaultModelsExpandDepth:  1\n"), []byte("defaultModelsExpandDepth:  1 \n"))
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }

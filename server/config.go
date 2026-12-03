@@ -156,7 +156,7 @@ func EnsureDefaultConfig() {
 	delete(opts, "data_directory")
 	delete(opts, "global_context_paths")
 	m := map[string]any{
-		"model":     map[string]any{"model": "adm-models", "provider": "admAgent"},
+		"model":     map[string]any{"model": "localModel", "provider": "local"},
 		"providers": defaultProviders(),
 		"options":   opts,
 		"tools":     map[string]any{"ls": map[string]any{"max_depth": 2, "max_items": 100}},
@@ -168,8 +168,7 @@ func EnsureDefaultConfig() {
 	slog().Printf("config: 已生成默认全局配置 %s", path)
 }
 
-// defaultProviders 复刻原版内置 provider（admAgent 桥接模型 adm-models）。
-// 原版默认配置里的第三方 api_key 不复制进本仓库（见差分白名单）。
+// defaultProviders 包含 0.4.9 的 admAgent 桥接 provider 与 local/localModel。
 func defaultProviders() map[string]any {
 	return map[string]any{
 		"admAgent": map[string]any{
@@ -188,6 +187,20 @@ func defaultProviders() map[string]any {
 					"supports_images":            true,
 					"can_reason":                 true,
 					"options":                    map[string]any{},
+				},
+			},
+		},
+		"local": map[string]any{
+			"id":       "local",
+			"name":     "Local",
+			"base_url": "http://127.0.0.1:1010/v1",
+			"type":     "openai-compat",
+			"models": []any{
+				map[string]any{
+					"id": "localModel", "name": "Local Model",
+					"ctx_size": 128000, "context_window": 128000,
+					"output_tokens": 32768, "default_max_tokens": 32768,
+					"options": map[string]any{},
 				},
 			},
 		},
@@ -481,14 +494,15 @@ func (cs *ConfigStore) Selected() SelectedModel {
 
 // Provider 是一个 openai-compat 提供商配置。
 type Provider struct {
-	ID       string      `json:"id"`
-	Name     string      `json:"name"`
-	BaseURL  string      `json:"base_url,omitempty"`
-	Type     string      `json:"type"`
-	APIKey   string      `json:"api_key"`
-	Discover bool        `json:"discover_models"`
-	Models   []ModelInfo `json:"models"`
-	MaxConns int         `json:"-"`
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	BaseURL     string      `json:"base_url,omitempty"`
+	Type        string      `json:"type"`
+	APIKey      string      `json:"api_key,omitempty"`
+	Discover    bool        `json:"-"`
+	DiscoverSet bool        `json:"-"`
+	Models      []ModelInfo `json:"models"`
+	MaxConns    int         `json:"-"`
 }
 
 // ProvidersMap 返回按 id 索引的 provider 映射。GET /config 与工作区 config 里的
@@ -524,8 +538,9 @@ func (cs *ConfigStore) Providers() []Provider {
 		if t, ok := p["type"].(string); ok && t != "" {
 			prov.Type = t
 		}
-		if d, ok := p["discover_models"].(bool); ok {
-			prov.Discover = d
+		if rawValue, exists := p["discover_models"]; exists {
+			prov.DiscoverSet = true
+			prov.Discover, _ = rawValue.(bool)
 		}
 		if models, ok := p["models"].([]any); ok {
 			for _, mm := range models {

@@ -196,3 +196,10 @@ pwsh -File scripts/server-baseline.ps1 -OutFile doc/admx-server-baseline.json
 - **主程序差异**：安装版 `ADMX.exe` 为 42,195,414 字节、产品版本 0.8.5（SHA256 `E4D00B5F…`），与构建主程序仅 3 字节不同，位置 offset `22844267–22844269`，属于 NSIS `BUNDLE_TYPE_*` 标记。
 - **安装版验证**：通过 `Invoke-CimMethod Win32_Process Create` 分离启动；真实 `Tauri Window` / `ADMX` UIA 状态为「就绪」，无「停止」按钮，输入框已启用。运行 sidecar SHA256 与本仓库源码构建值一致；旧 `admAgent.exe` 未启动。未开启临时 CDP，9224 端口无监听；本次未发送真实模型请求。
 - **首次启动配置补默认项**：安装前后配置核对是在启动应用前完成。首次启动后，全局 `admAgent.json` 增加缺失的 `options.compact.enabled` 默认字段（382 → 447 字节）；结构化比较确认原有字段路径和值及 provider 列表不变，桌面 `config.json` 哈希仍未变化。
+
+## ADMX 0.8.5 再次 GNU NSIS 覆盖更新与延迟就绪复核（2026-12-04）
+
+- **类型检查与构建**：`pnpm typecheck` 通过。使用 `stable-x86_64-pc-windows-gnu` 与 WinLibs 执行 `pnpm tauri build --target x86_64-pc-windows-gnu --bundles nsis`，退出码 0；产物 `ADMX_0.8.5_x64-setup.exe` 为 14,723,413 字节（SHA256 `01CECE32975C649DBAE57227F2DCBF55B62A74C1608DA5B174167E3F741F2040`），主程序 42,195,794 字节（SHA256 `3D73379E…`）。构建只有既有 `.rsrc merge failure: multiple non-default manifests` 警告。
+- **覆盖前门禁**：安装路径 `%LOCALAPPDATA%\ADMX` 的唯一主进程 UIA 为真实 `Tauri Window` / `ADMX`，状态「就绪」、无停止按钮、输入框启用；按精确 `ExecutablePath` 匹配主程序与 sidecar 并备份主程序、两代 sidecar 和两份配置到当次 PI scratch。
+- **覆盖结果**：NSIS `/S` 退出码 0。`config.json` SHA256 `8D1F0272…`、全局 `admAgent.json` SHA256 `F6853FCE…` 安装前后相同；新 `%LOCALAPPDATA%\ADMX\admxAgent.exe` SHA256 `8B45CDCE…` 与 `src-tauri/binaries/admxAgent-x86_64-pc-windows-gnu.exe` 完全一致。旧 `admAgent.exe` 保留但未运行。
+- **主程序与启动**：安装版 `ADMX.exe` 为 42,195,794 字节，产品版本 0.8.5；与构建主程序仅 3 字节不同（offset `22844267–22844269`，NSIS `BUNDLE_TYPE_*` 标记）。用 `Invoke-CimMethod Win32_Process Create` 分离启动后等待 10 秒复查：真实 Tauri 窗口持续运行，UIA 显示「就绪」、无停止按钮且输入框启用；此前同时出现的「正在加载会话与工具…」提示已消失。源码 sidecar 正在运行，旧 sidecar 进程数 0，9224 无监听；本轮未发送真实模型请求。

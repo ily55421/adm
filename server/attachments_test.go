@@ -266,7 +266,7 @@ func TestAttachmentNotesEndToEnd(t *testing.T) {
 		switch {
 		case len(r.Tools) == 0 && r.MaxTokens != nil && *r.MaxTokens == 40:
 			titleReq = &r
-		case len(r.Tools) > 0:
+		case len(r.Tools) > 0 && mainReq == nil:
 			mainReq = &r
 		}
 	}

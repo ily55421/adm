@@ -105,7 +105,7 @@ func (ws *workspace) describeImage(ctx context.Context, dataURL, prompt string) 
 	if !ok {
 		return "", fmt.Errorf("未配置 agent_vision_model")
 	}
-	llm := NewLLMClient(prov.BaseURL, prov.APIKey, model)
+	llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, model, agentProxyURL(ws.config))
 	msgs := []LLMMessage{
 		{Role: "system", Content: visionSystemPrompt},
 		{Role: "user", Content: []map[string]any{

@@ -1,5 +1,5 @@
 param(
-  [string]$Exe = "$PSScriptRoot\..\..\src-tauri\binaries\admAgent-x86_64-pc-windows-gnu.exe",
+  [string]$Exe = "$PSScriptRoot\..\..\adm-binaries\admAgent_0.4.9_Windows_x86_64\admAgent_0.4.9_Windows_x86_64\admAgent.exe",
   [string]$Out = "$env:PI_SCRATCH_DIR\parity",
   [string]$ServerRoot = '',
   [switch]$SkipOriginal,
@@ -17,7 +17,11 @@ $serverRoot = if ($ServerRoot) { (Resolve-Path -LiteralPath $ServerRoot).Path } 
 if (-not (Test-Path -LiteralPath (Join-Path $serverRoot 'parity_test.go'))) {
   throw "未找到 $serverRoot\parity_test.go，请用 -ServerRoot 指定服务端源码目录"
 }
+if (-not (Test-Path -LiteralPath $Exe)) {
+  throw "未找到原版 EXE：$Exe"
+}
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = (Resolve-Path -LiteralPath $Out).Path
 
 function New-FreePort {
   $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -33,7 +37,7 @@ function Write-ParityConfig([string]$base) {
     model     = @{ model = 'adm-models'; provider = 'admAgent' }
     providers = @{
       admAgent = @{
-        id = 'admAgent'; name = 'admAgent'; type = 'openai-compat'; discover_models = $false
+        id = 'admAgent'; name = 'admAgent'; type = 'openai-compat'; api_key = 'parity-local-only'; discover_models = $false
         models = @(@{
           id = 'adm-models'; name = 'adm-models'; ctx_size = 256000
           provider_max_output_tokens = 65536; default_reasoning_effort = 'medium'
@@ -58,7 +62,8 @@ function Invoke-Capture([string]$label, [string]$baseUrl) {
   if ($baseUrl) { $env:PARITY_BASEURL = $baseUrl } else { Remove-Item Env:PARITY_BASEURL -ErrorAction SilentlyContinue }
   Push-Location $serverRoot
   try {
-    go test . -run TestParityCapture -count=1 -v 2>&1 | Select-Object -Last 6 | ForEach-Object { "  $_" }
+    go test . -run TestParityCapture -count=1 -v
+    if ($LASTEXITCODE -ne 0) { throw "parity capture 失败：$label（exit=$LASTEXITCODE）" }
   } finally { Pop-Location }
 }
 
@@ -110,8 +115,9 @@ function Normalize-Text([string]$s) {
   }
   # 测试侧已把 scratch 路径里的 UUID 归一化成 <uuid>，全路径不再匹配；按 <leaf>\<seg> 段补刀
   foreach ($seg in @('orig', 'emb')) {
-    $s = $s.Replace("$leaf\$seg", '<root>')
-    $s = $s.Replace("$($leaf.Replace('\', '\\'))\\$seg", '<root>')
+    foreach ($sep in @('\', '\\')) {
+      $s = $s.Replace("$leaf$sep$seg$sep", "<root>$sep")
+    }
   }
   $s = [regex]::Replace($s, '"api_key":"[^"]*"', '"api_key":"<key>"')
   return $s
@@ -150,7 +156,7 @@ $orderOnly = 0
 $wl = 0
 # 已文档化的允许差异（不是实现差距）：id -> 原因
 $whitelist = @{
-  'version' = '内嵌标识 0.4.7-admx.N'
+  'version' = '内嵌标识 0.4.9-admx.N'
   'config'  = '原版 GET /v1/config 会把全局配置合并三次，args / skills_paths 因此重复；内嵌不复刻该放大'
 }
 foreach ($id in $ids) {

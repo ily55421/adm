@@ -214,7 +214,7 @@ func (w *workspace) runPreToolUseHooks(ctx context.Context, sessionID, toolName 
 					outcomes[i] = hookOutcome{}
 				}
 			}()
-			outcomes[i] = w.runOneHook(ctx, spec, string(payloadBytes), sessionID, toolName)
+			outcomes[i] = w.runOneHook(ctx, spec, string(payloadBytes), sessionID, toolName, input)
 		}(i, spec)
 	}
 	wg.Wait()
@@ -255,8 +255,8 @@ func (w *workspace) runPreToolUseHooks(ctx context.Context, sessionID, toolName 
 }
 
 // runOneHook 执行单条 hook 并解析输出。
-func (w *workspace) runOneHook(ctx context.Context, spec hookSpec, stdin, sessionID, toolName string) hookOutcome {
-	env := hookEnv(w, sessionID, toolName)
+func (w *workspace) runOneHook(ctx context.Context, spec hookSpec, stdin, sessionID, toolName string, input map[string]any) hookOutcome {
+	env := hookEnv(w, sessionID, toolName, input)
 	stdout, stderr, exit, timedOut := runHookShell(ctx, w.Path, spec.Command, env, stdin, spec.Timeout)
 	if timedOut {
 		slog().Printf("Hook timed out: command=%q timeout=%s", spec.Command, spec.Timeout)
@@ -276,7 +276,7 @@ func (w *workspace) runOneHook(ctx context.Context, spec hookSpec, stdin, sessio
 }
 
 // hookEnv 构造 hook 进程环境变量（继承 + 工作区 env + ADMAGENT_*）。
-func hookEnv(w *workspace, sessionID, toolName string) []string {
+func hookEnv(w *workspace, sessionID, toolName string, input map[string]any) []string {
 	env := envList(w)
 	env = append(env,
 		"ADMAGENT_EVENT="+hookEventPreToolUse,
@@ -285,6 +285,12 @@ func hookEnv(w *workspace, sessionID, toolName string) []string {
 		"ADMAGENT_CWD="+w.Path,
 		"ADMAGENT_PROJECT_DIR="+w.Path,
 	)
+	if command, _ := input["command"].(string); command != "" {
+		env = append(env, "TOOL_INPUT_COMMAND="+command, "ADMAGENT_TOOL_INPUT_COMMAND="+command)
+	}
+	if path, _ := input["file_path"].(string); path != "" {
+		env = append(env, "TOOL_INPUT_FILE_PATH="+path, "ADMAGENT_TOOL_INPUT_FILE_PATH="+path)
+	}
 	return env
 }
 

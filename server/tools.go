@@ -479,13 +479,14 @@ var toolWrite = toolDef{
 	Run: func(tc *toolCtx, args map[string]any) (string, bool) {
 		p, _ := args["file_path"].(string)
 		content, _ := args["content"].(string)
+		overwrite, _ := args["overwrite"].(bool)
 		abs, err := tc.resolveWspath(p)
 		if err != nil {
 			return err.Error(), true
 		}
 		old, err := os.ReadFile(abs)
 		if err == nil {
-			if !tc.store.CompleteFileRead(tc.sessionID, abs, old) {
+			if !overwrite && !tc.store.CompleteFileRead(tc.sessionID, abs, old) {
 				return fmt.Sprintf("write refused: existing file %s must be read in full and remain unchanged before whole-file replacement. Use view with no offset/limit, then retry.", p), true
 			}
 			_, _ = tc.store.SaveFileSnapshot(tc.sessionID, abs, string(old))
@@ -602,6 +603,9 @@ func applyEdit(tc *toolCtx, p string, pairs []editPair) (string, bool) {
 	data, err := os.ReadFile(abs)
 	if err != nil {
 		return fmt.Sprintf("read %s: %v", p, err), true
+	}
+	if tc.sessionID != "" && !tc.store.CompleteFileRead(tc.sessionID, abs, data) {
+		return fmt.Sprintf("edit refused: existing file %s must be read in full and remain unchanged before editing. Use view with no offset/limit, then retry.", p), true
 	}
 	content := string(data)
 	_, _ = tc.store.SaveFileSnapshot(tc.sessionID, abs, content)
@@ -1018,55 +1022,9 @@ var toolTodos = toolDef{
 }
 
 // ===== admAgent_logs（读内嵌 server JSONL 日志） =====
-
 var toolAdmAgentLogs = toolDef{
 	Name: "admAgent_logs",
-	Desc: "Query structured JSONL logs for server or desktop diagnostics. Supports source (server or desktop), level, session_id and turn filters. Log messages are redacted and each response is bounded.",
-	Params: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"lines":      map[string]any{"type": "integer", "description": "Maximum records (default 200, max 1000)"},
-			"source":     map[string]any{"type": "string", "description": "Optional log source: server or desktop"},
-			"level":      map[string]any{"type": "string", "description": "Optional log level: DEBUG, INFO, WARN, ERROR"},
-			"session_id": map[string]any{"type": "string", "description": "Optional session ID filter"},
-			"turn":       map[string]any{"type": "integer", "description": "Optional turn/step filter"},
-		},
-		"required":             []string{},
-		"additionalProperties": false,
-	},
-	Run: func(tc *toolCtx, args map[string]any) (string, bool) {
-		max := 200
-		if value, ok := numArg(args["lines"]); ok && int(value) > 0 {
-			max = int(value)
-		}
-		source, _ := args["source"].(string)
-		level, _ := args["level"].(string)
-		sessionID, _ := args["session_id"].(string)
-		turn := 0
-		if value, ok := numArg(args["turn"]); ok {
-			turn = int(value)
-		}
-		paths := ServerLogPaths()
-		if strings.EqualFold(source, "desktop") {
-			paths = DesktopLogPaths()
-		}
-		records, err := readServerLogRecords(paths, max, source, level, sessionID, turn)
-		if err != nil {
-			return fmt.Sprintf("read log: %v", err), true
-		}
-		if len(records) == 0 {
-			return "No matching log records.", false
-		}
-		data, err := json.MarshalIndent(records, "", "  ")
-		if err != nil {
-			return fmt.Sprintf("encode log records: %v", err), true
-		}
-		if len(data) > 48<<10 {
-			data = data[:48<<10]
-			data = append(data, []byte("\n... (truncated)")...)
-		}
-		return string(data), false
-	},
+	Run:  queryAgentLogs,
 }
 
 // numArg 从 map 里宽松读取数字参数。

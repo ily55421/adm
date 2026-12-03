@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,6 +16,12 @@ const maxSteps = 1000
 
 // queueLimit 是会话繁忙时允许排队的提示数（超出返回 409）。
 const queueLimit = 10
+
+const (
+	todoReminder    = "<system_reminder>This is a reminder to keep your task list in step with reality. DO NOT mention this reminder to the user explicitly because you are using a todo list and they are already aware.\nIf you are working on tasks that would benefit from a todo list, use the \"todos\" tool and write the full list back the moment an item's work is actually done - do not batch the updates for the end of the turn.\nIf not, please feel free to ignore this message.</system_reminder>"
+	noToolNudge     = "You stopped and replied with text but called no tools. As a coding agent you must actually execute tools (read files, search, run shell, edit code) to complete the task — do not just describe what to do. To fetch a URL or web content, use the fetch tool; never run curl via bash. Continue now by calling the appropriate tool."
+	maxNoToolNudges = 2
+)
 
 // coordinator 是 agent 运行循环（对应 internal/agent 的 coordinator）。
 type coordinator struct {
@@ -195,7 +200,16 @@ func (c *coordinator) finishRun(sessionID string) {
 func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	sessionID := msg.SessionID
 	ws := c.ws
-	defer c.finishRun(sessionID)
+	turnTrace := "t_" + randUUID()
+	slog().Printf("agent.turn: Agent turn started evt=agent.turn.start session_id=%s run_id=%s turn=%s", sessionID, msg.RunID, turnTrace)
+	defer func() {
+		state := "completed"
+		if ctx.Err() != nil {
+			state = "cancelled"
+		}
+		slog().Printf("agent.turn: Agent turn finished evt=agent.turn.finish session_id=%s run_id=%s turn=%s state=%s", sessionID, msg.RunID, turnTrace, state)
+		c.finishRun(sessionID)
+	}()
 
 	sess, err := ws.store.GetSession(sessionID)
 	if err != nil {
@@ -253,7 +267,7 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 		c.failRun(sessionID, msg.RunID, "", fmt.Sprintf("model %q (provider %q) 未配置或缺少 base_url", sel.Model, sel.Provider))
 		return
 	}
-	llm := NewLLMClient(prov.BaseURL, prov.APIKey, sel.Model)
+	llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, sel.Model, agentProxyURL(ws.config))
 	llmOpts := LLMOptions{
 		Temperature:     sel.Temperature,
 		TopP:            sel.TopP,
@@ -284,6 +298,8 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	if sess.MessageCount <= 1 {
 		ws.refineTitleWithLLM(ctx, llm, sessionID, msg.Prompt, attNotes.infoBlock, func() { c.publishSession(sessionID) })
 	}
+	// Rail 3：主请求前发送归档查询改写请求（0.4.9 运行时契约）。
+	recallRewrite := ws.rewriteRecallQuery(ctx, llm, msg.Prompt, attNotes.notice)
 
 	// 工具（决策轮不注册工具）
 	var toolDefs []toolDef
@@ -316,7 +332,8 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	var runErr error
 	cancelled := false
 	repeatedCalls := newRepeatedCallGuard()
-
+	usedToolThisTurn := false
+	noToolNudges := 0
 loop:
 	for step := 1; step <= maxSteps; step++ {
 		if ctx.Err() != nil {
@@ -328,9 +345,22 @@ loop:
 			runErr = fmt.Errorf("读取历史失败: %w", err)
 			break
 		}
+		if msg.Decision == nil && ws.shouldAutoCompact(systemPrompt, toolDefs, history, modelInfo.ContextWindow) {
+			if err := ws.summarizeInternal(ctx, sessionID, true); err == nil {
+				continue
+			}
+		}
 		llmMsgs := buildLLMMessages(systemPrompt, history, modelInfo.SupportsImages)
+		if msg.Decision == nil {
+			llmMsgs = append([]LLMMessage{llmMsgs[0], {Role: "user", Content: todoReminder}}, llmMsgs[1:]...)
+		}
 		applyTurnNote(llmMsgs, turnNotes[userMsg.ID])
-
+		if msg.Decision == nil {
+			queries := recallQueryVariants(msg.Prompt, recallRewrite)
+			if recall := ws.passiveRecallBlock(sessionID, queries, llmMsgs, modelInfo.ContextWindow, toolTok); recall != "" {
+				llmMsgs = append(llmMsgs, LLMMessage{Role: "user", Content: recall})
+			}
+		}
 		assistant, err := ws.store.CreateMessage(sessionID, "assistant", nil, sel.Model, sel.Provider)
 		if err != nil {
 			runErr = err
@@ -398,8 +428,16 @@ loop:
 			return nil
 		})
 		if streamErr != nil {
+			reason := "error"
 			if ctx.Err() != nil {
 				cancelled = true
+				reason = "canceled"
+			}
+			assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "finish", Data: map[string]any{"reason": reason, "time": nowSec()}})
+			_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
+			ws.store.FinishMessage(assistantMsg.ID)
+			ws.broker.Publish("message", "updated", assistantMsg)
+			if cancelled {
 				break loop
 			}
 			runErr = streamErr
@@ -424,6 +462,9 @@ loop:
 				"provider_executed": false, "finished": true,
 			}})
 		}
+		if len(toolCalls) > 0 {
+			usedToolThisTurn = true
+		}
 		// finish part
 		fr := "stop"
 		if finishReason == "tool_calls" || finishReason == "tool_use" || len(toolCalls) > 0 {
@@ -441,12 +482,10 @@ loop:
 			if textPart != nil {
 				finalText = textPart.Data["text"].(string)
 			}
-			// 决策轮：校验输出契约
 			if msg.Decision != nil {
 				dp, derr := parseDecisionOutput(finalText, msg.Decision.Mode)
 				if derr != nil {
 					runErr = fmt.Errorf("invalid decision output after %d attempts: %v", step, derr)
-					// 一次重试机会（与真实服务端的两次上限一致）
 					if step == 1 {
 						hint := "\n\n你上一条回复不满足决策输出契约（" + derr.Error() + "）。请重新回复，只输出一个 <adm_decision_result> JSON 块。"
 						retry, rerr := ws.store.CreateMessage(sessionID, "user", []Part{
@@ -454,7 +493,7 @@ loop:
 							{Type: "finish", Data: map[string]any{"reason": "stop", "time": 0}},
 						}, "", "")
 						if rerr == nil {
-							_ = retry
+							ws.broker.Publish("message", "created", retry)
 							continue
 						}
 					}
@@ -462,6 +501,18 @@ loop:
 					assistantMsg.Parts = append(assistantMsg.Parts, dp)
 					_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
 					ws.broker.Publish("message", "updated", assistantMsg)
+				}
+				break loop
+			}
+			if finalText != "" && !usedToolThisTurn && noToolNudges < maxNoToolNudges {
+				noToolNudges++
+				nudge, nerr := ws.store.CreateMessage(sessionID, "user", []Part{
+					{Type: "text", Data: map[string]any{"text": noToolNudge}},
+					{Type: "finish", Data: map[string]any{"reason": "stop", "time": 0}},
+				}, "", "")
+				if nerr == nil {
+					ws.broker.Publish("message", "created", nudge)
+					continue
 				}
 			}
 			break loop
@@ -771,114 +822,52 @@ func buildLLMMessages(systemPrompt string, history []Message, supportsImages boo
 	return msgs
 }
 
-// ===== 系统提示词 =====
+// shouldAutoCompact 在发送前估算固定前缀与工作历史，超窗口时触发自动压缩。
+func (ws *workspace) shouldAutoCompact(systemPrompt string, tools []toolDef, history []Message, contextWindow int64) bool {
+	if contextWindow <= 0 || len(history) < 4 {
+		return false
+	}
+	tokens := estimateTokens(systemPrompt) + toolSchemaTokens(tools)
+	for _, message := range history {
+		tokens += estimateTokens(agentMessageText(message))
+	}
+	reserve := contextWindow / 8
+	if reserve < 1024 {
+		reserve = 1024
+	}
+	if contextWindow >= 128000 && reserve < 6144 {
+		reserve = 6144
+	}
+	return tokens > contextWindow-reserve
+}
 
-// buildSystemPrompt 组装系统提示词：身份 + 项目上下文 + skills + 工具约定。
-func buildSystemPrompt(ws *workspace, modelInfo ModelInfo, tools []toolDef, decision *DecisionSpec) string {
+func agentMessageText(message Message) string {
 	var b strings.Builder
-	b.WriteString("You are admAgent, the embedded coding & task agent of the ADM desktop app. You run in a real workspace on the user's machine and can read, edit, search files and run shell commands.\n\n")
-	fmt.Fprintf(&b, "Environment: %s/%s, workdir: %s\n", goos(), goarch(), ws.Path)
-	if modelInfo.ContextWindow > 0 {
-		fmt.Fprintf(&b, "Context window: %d tokens. Keep outputs focused; for large reads use offset/limit.\n", modelInfo.ContextWindow)
-	}
-
-	// 项目上下文（context_paths 里的第一个存在的文件）
-	if ctxText := readContextFiles(ws); ctxText != "" {
-		b.WriteString("\n===== Project instructions =====\n")
-		b.WriteString(ctxText)
-	}
-
-	// 工具约定
-	b.WriteString(`
-===== Tool usage =====
-- Use view/ls/glob/grep to explore before editing; edit files with precise old_string context.
-- Prefer edit/multiedit over rewriting whole files with write.
-- Run checks/tests via bash after non-trivial changes.
-- Keep going until the task is done: after each tool result, continue reasoning or call the next tool. Do not stop to ask permission you can infer; the user sees permission prompts automatically when needed.
-- You have a hard budget of 64 tool-call steps per turn. If you approach the limit, wrap up and report status.
-- Use the todos tool to plan multi-step work and keep it current.
-`)
-
-	// skills
-	if skills := listSkills(ws); len(skills) > 0 {
-		b.WriteString("\n===== Available skills =====\n")
-		for _, s := range skills {
-			fmt.Fprintf(&b, "- %s: %s\n", s.Name, firstLine(s.Description, 160))
+	for _, part := range message.Parts {
+		switch part.Type {
+		case "text", "reasoning":
+			if text, _ := part.Data["text"].(string); text != "" {
+				b.WriteString(text)
+			}
+			if thinking, _ := part.Data["thinking"].(string); thinking != "" {
+				b.WriteString(thinking)
+			}
+		case "tool_call":
+			b.WriteString(fmt.Sprint(part.Data["name"]))
+			b.WriteString(fmt.Sprint(part.Data["input"]))
+		case "tool_result":
+			b.WriteString(fmt.Sprint(part.Data["content"]))
 		}
-		b.WriteString("When a task matches a skill, follow its guidance; read the skill content via the skills API if needed.\n")
-	}
-
-	b.WriteString(`
-===== Communication =====
-- 默认使用中文回复（用户用英文提问时用英文）。代码、命令、路径保持原文。
-- 回复简洁直接：先给结论/代码，再给必要说明；不要输出与任务无关的客套。
-- 代码块标注语言；文件路径用反引号。
-- 不要在回复末尾附加上下文摘要或计划复述，除非用户要求。
-`)
-
-	if decision != nil {
-		b.WriteString(buildDecisionContract(decision))
+		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
-// readContextFiles 读取项目上下文文件（context_paths，全部命中时合并，上限 32KB）。
-func readContextFiles(ws *workspace) string {
-	paths, _ := ws.config.ResolvedOptions(ws.Path, ws.dataDir)["context_paths"].([]string) // ResolvedOptions 返回 []any
-	_ = paths
-	var out []string
-	total := 0
-	seen := map[string]bool{}
-	var candidates []string
-	opts := ws.config.Merged()
-	if raw, ok := opts["options"].(map[string]any); ok {
-		if cp, ok := raw["context_paths"].([]any); ok {
-			for _, p := range cp {
-				if s, ok := p.(string); ok {
-					candidates = append(candidates, filepath.Join(ws.Path, s))
-				}
-			}
-		} else if cp, ok := raw["context_paths"].([]string); ok {
-			for _, s := range cp {
-				candidates = append(candidates, filepath.Join(ws.Path, s))
-			}
-		}
-	}
-	// 全局上下文
-	if raw, ok := opts["options"].(map[string]any); ok {
-		if gp, ok := raw["global_context_paths"].([]any); ok {
-			for _, p := range gp {
-				if s, ok := p.(string); ok {
-					candidates = append(candidates, s)
-				}
-			}
-		} else if gp, ok := raw["global_context_paths"].([]string); ok {
-			candidates = append(candidates, gp...)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = defaultContextPathsGlobal(ws.Path)
-	}
-	for _, c := range candidates {
-		if seen[c] {
-			continue
-		}
-		seen[c] = true
-		data, err := os.ReadFile(c)
-		if err != nil || len(data) == 0 {
-			continue
-		}
-		text := string(data)
-		if total+len(text) > 32<<10 {
-			text = text[:(32<<10)-total]
-		}
-		out = append(out, "# "+filepath.Base(c)+"\n"+text)
-		total += len(text)
-		if total >= 32<<10 {
-			break
-		}
-	}
-	return strings.Join(out, "\n\n")
+// ===== 系统提示词 =====
+
+// buildSystemPrompt 组装 0.4.9 系统提示词；模板来自隔离实例的假 LLM 抓包。
+func buildSystemPrompt(ws *workspace, modelInfo ModelInfo, tools []toolDef, decision *DecisionSpec) string {
+	return renderSystemPromptTemplate(ws, modelInfo, tools, decision)
 }
 
 func defaultContextPathsGlobal(workdir string) []string {

@@ -6,12 +6,16 @@ package server
 //   - stdio 往返：工具 / Prompt / 资源的数量与内容
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -245,4 +249,307 @@ rl.on('line', (line) => {
 			t.Fatalf("工具目录缺少 %s: %v", want, names)
 		}
 	}
+}
+
+type mcpTransportTestRequest struct {
+	ID     *int64         `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+type mcpTransportTestResult struct {
+	data json.RawMessage
+	err  error
+}
+
+func mcpTransportTestResponse(id int64, result any) []byte {
+	data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	return data
+}
+
+func mcpTransportTestReadRequest(r *http.Request) (mcpTransportTestRequest, error) {
+	var request mcpTransportTestRequest
+	err := json.NewDecoder(r.Body).Decode(&request)
+	return request, err
+}
+
+func TestMCPStreamableHTTPTransportStateMachine(t *testing.T) {
+	getEvent := make(chan []byte, 4)
+	reconnected := make(chan http.Header, 1)
+	deleted := make(chan string, 1)
+	var getMu sync.Mutex
+	getCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-MCP-Test") != "auth-value" {
+			http.Error(w, "missing configured header", http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getMu.Lock()
+			getCount++
+			first := getCount == 1
+			getMu.Unlock()
+			if !first {
+				reconnected <- r.Header.Clone()
+			}
+			if r.Header.Get("Mcp-Session-Id") != "session-http" || r.Header.Get("Mcp-Protocol-Version") != "2025-03-26" {
+				http.Error(w, "missing streamable HTTP session headers", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Mcp-Session-Id", "session-http")
+			w.Header().Set("Mcp-Protocol-Version", "2025-03-26")
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			if first {
+				_, _ = fmt.Fprint(w, "id: get-event-1\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/probe\"}\n\n")
+				flusher.Flush()
+				return
+			}
+			for {
+				select {
+				case event := <-getEvent:
+					_, _ = fmt.Fprintf(w, "id: get-event-2\nevent: message\ndata: %s\n\n", event)
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case http.MethodDelete:
+			deleted <- r.Header.Get("Mcp-Session-Id")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPost:
+			if r.Header.Get("Content-Type") != "application/json" || !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				http.Error(w, "incorrect MCP request headers", http.StatusBadRequest)
+				return
+			}
+			request, err := mcpTransportTestReadRequest(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if request.Method != "initialize" && (r.Header.Get("Mcp-Session-Id") != "session-http" || r.Header.Get("Mcp-Protocol-Version") != "2025-03-26") {
+				http.Error(w, "missing MCP session headers", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Mcp-Session-Id", "session-http")
+			w.Header().Set("Mcp-Protocol-Version", "2025-03-26")
+			var result any = map[string]any{}
+			switch request.Method {
+			case "initialize":
+				result = map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "fixture", "version": "1"}}
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+				return
+			case "tools/list":
+				getEvent <- mcpTransportTestResponse(*request.ID, map[string]any{"tools": []any{map[string]any{"name": "via_get"}}})
+				w.WriteHeader(http.StatusAccepted)
+				return
+			case "prompts/list":
+				result = map[string]any{"prompts": []any{}}
+			case "resources/list":
+				result = map[string]any{"resources": []any{}}
+				payload := mcpTransportTestResponse(*request.ID, result)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "id: post-event-9\nevent: message\ndata: %s\n\n", payload)
+				return
+			case "test/json":
+				result = map[string]any{"ok": true}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if request.ID == nil {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			_, _ = w.Write(mcpTransportTestResponse(*request.ID, result))
+		default:
+			http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	client := newMCPClient("http-fixture", mcpServerConfig{Type: "http", URL: server.URL, Headers: map[string]string{"X-MCP-Test": "auth-value"}, Timeout: 3 * time.Second})
+	defer client.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := client.start(ctx); err != nil {
+		client.stop()
+		t.Fatalf("Streamable HTTP start: %v", err)
+	}
+	if info := client.info(); info.State != mcpStateConnected || info.ToolCount != 1 {
+		t.Fatalf("Streamable HTTP client did not connect through GET SSE: %+v", info)
+	}
+	select {
+	case headers := <-reconnected:
+		if headers.Get("Last-Event-ID") != "get-event-1" {
+			t.Errorf("GET SSE resume header = %q, want get-event-1", headers.Get("Last-Event-ID"))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("GET SSE stream did not reconnect with its event id")
+	}
+	if raw, err := client.request(ctx, "resources/list", map[string]any{}); err != nil {
+		t.Fatalf("POST SSE response: %v", err)
+	} else if !strings.Contains(string(raw), `"resources"`) {
+		t.Fatalf("POST SSE result not dispatched: %s", raw)
+	}
+	if raw, err := client.request(ctx, "test/json", map[string]any{}); err != nil || !strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("JSON POST response: %s, %v", raw, err)
+	}
+	client.stop()
+	select {
+	case sessionID := <-deleted:
+		if sessionID != "session-http" {
+			t.Errorf("DELETE session id = %q, want session-http", sessionID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("client shutdown did not DELETE the HTTP session")
+	}
+}
+
+func TestMCPLegacySSEEndpointAndConcurrentDispatch(t *testing.T) {
+	events := make(chan []byte, 16)
+	postedCancel := make(chan struct{}, 1)
+	postedMethods := make(chan string, 16)
+	var headerMu sync.Mutex
+	var getHeader http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-MCP-Test") != "legacy-auth" {
+			http.Error(w, "missing configured header", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/sse" {
+			headerMu.Lock()
+			getHeader = r.Header.Clone()
+			headerMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "event: endpoint\ndata: /message?channel=fixture\n\n")
+			flusher.Flush()
+			for {
+				select {
+				case event := <-events:
+					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", event)
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/message" {
+			request, err := mcpTransportTestReadRequest(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			postedMethods <- request.Method
+			if request.ID != nil {
+				var result any = map[string]any{}
+				switch request.Method {
+				case "initialize":
+					result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}}
+				case "tools/list":
+					result = map[string]any{"tools": []any{}}
+				case "prompts/list":
+					result = map[string]any{"prompts": []any{}}
+				case "resources/list":
+					result = map[string]any{"resources": []any{}}
+				case "test/one", "test/two":
+					result = map[string]any{"method": request.Method}
+				case "test/cancel":
+					postedCancel <- struct{}{}
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				response := mcpTransportTestResponse(*request.ID, result)
+				if request.Method == "test/one" {
+					go func() {
+						time.Sleep(100 * time.Millisecond)
+						events <- response
+					}()
+				} else {
+					events <- response
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	client := newMCPClient("legacy-fixture", mcpServerConfig{Type: "sse", URL: server.URL + "/sse", Headers: map[string]string{"X-MCP-Test": "legacy-auth"}, Timeout: 3 * time.Second})
+	defer client.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := client.start(ctx); err != nil {
+		client.stop()
+		t.Fatalf("legacy SSE start: %v", err)
+	}
+	if info := client.info(); info.State != mcpStateConnected {
+		t.Fatalf("legacy SSE client did not connect: %+v", info)
+	}
+	resultOne := make(chan mcpTransportTestResult, 1)
+	resultTwo := make(chan mcpTransportTestResult, 1)
+	go func() {
+		data, err := client.request(ctx, "test/one", map[string]any{})
+		resultOne <- mcpTransportTestResult{data: data, err: err}
+	}()
+	go func() {
+		data, err := client.request(ctx, "test/two", map[string]any{})
+		resultTwo <- mcpTransportTestResult{data: data, err: err}
+	}()
+	for name, resultCh := range map[string]<-chan mcpTransportTestResult{
+		"test/one": resultOne,
+		"test/two": resultTwo,
+	} {
+		select {
+		case result := <-resultCh:
+			var value map[string]string
+			if result.err != nil || json.Unmarshal(result.data, &value) != nil || value["method"] != name {
+				t.Errorf("legacy response for %s was misrouted: %s, %v", name, result.data, result.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("legacy SSE response timed out for %s", name)
+		}
+	}
+
+	cancelCtx, cancelRequest := context.WithCancel(ctx)
+	cancelResult := make(chan error, 1)
+	go func() {
+		_, err := client.request(cancelCtx, "test/cancel", map[string]any{})
+		cancelResult <- err
+	}()
+	select {
+	case <-postedCancel:
+		cancelRequest()
+	case <-time.After(2 * time.Second):
+		t.Fatal("legacy cancel request was not posted")
+	}
+	select {
+	case err := <-cancelResult:
+		if err != context.Canceled {
+			t.Errorf("pending legacy request cancellation = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("legacy pending request did not cancel")
+	}
+	client.cfg.Timeout = 80 * time.Millisecond
+	_, timeoutErr := client.request(ctx, "test/cancel", map[string]any{})
+	if timeoutErr == nil || !strings.Contains(timeoutErr.Error(), "timed out waiting for MCP response") {
+		t.Errorf("configured MCP timeout error = %v", timeoutErr)
+	}
+	client.rpcMu.Lock()
+	pendingCount := len(client.pending)
+	client.rpcMu.Unlock()
+	if pendingCount != 0 {
+		t.Errorf("cancelled / completed requests remain pending: %d", pendingCount)
+	}
+	headerMu.Lock()
+	initialHeader := getHeader
+	headerMu.Unlock()
+	if initialHeader.Get("Accept") != "text/event-stream" || initialHeader.Get("X-MCP-Test") != "legacy-auth" {
+		t.Errorf("legacy SSE GET headers were not preserved: %v", initialHeader)
+	}
+	client.stop()
 }

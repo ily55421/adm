@@ -161,14 +161,18 @@ func (j *bgJob) elapsed(now time.Time) (time.Duration, bool) {
 
 func jobOutputTimeout(args map[string]any) time.Duration {
 	seconds := 120
-	if raw, ok := numArg(args["timeout"]); ok {
+	minSeconds := 1
+	if raw, ok := numArg(args["timeout_seconds"]); ok {
 		seconds = int(raw)
-		if seconds < 1 {
-			seconds = 1
-		}
-		if seconds > 300 {
-			seconds = 300
-		}
+		minSeconds = 0
+	} else if raw, ok := numArg(args["timeout"]); ok {
+		seconds = int(raw)
+	}
+	if seconds < minSeconds {
+		seconds = minSeconds
+	}
+	if seconds > 300 {
+		seconds = 300
 	}
 	return time.Duration(seconds) * time.Second
 }

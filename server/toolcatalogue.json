@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "admAgent_info",
-      "description": "Get ADM（Auto Deploy Model）'s current runtime state: active model, provider, LSP/MCP status, skills, hooks, permissions, and disabled tools. No parameters needed.\r\n\r\n<usage>\r\n- Shows active model and provider, LSP/MCP server status, skills,\r\n  hooks, permissions mode, disabled tools, and key options\r\n- Use when diagnosing why something isn't working (missing diagnostics,\r\n  provider errors, MCP disconnections)\r\n- No parameters needed — always returns the full current state\r\n</usage>\r\n\r\n<tips>\r\n- Check [lsp] and [mcp] sections for service health\r\n- Check [providers] to see which providers are enabled and available\r\n- Check [skills] to see which skills are available and whether they have been\r\n  loaded this session\r\n- Check [hooks] to see which hook events are configured and whether the\r\n  hook runner is active\r\n- Pair with the admAgent-config skill to fix configuration issues\r\n</tips>\r\n",
+      "description": "Get ADM（Auto Deploy Model）'s current runtime state: active model, provider, LSP/MCP status, skills, hooks, permissions, and disabled tools. No parameters needed.\n\n<usage>\n- Shows active model and provider, LSP/MCP server status, skills,\n  hooks, permissions mode, disabled tools, and key options\n- Use when diagnosing why something isn't working (missing diagnostics,\n  provider errors, MCP disconnections)\n- No parameters needed — always returns the full current state\n</usage>\n\n<tips>\n- Check [lsp] and [mcp] sections for service health\n- Check [providers] to see which providers are enabled and available\n- Check [skills] to see which skills are available and whether they have been\n  loaded this session\n- Check [hooks] to see which hook events are configured and whether the\n  hook runner is active\n- Pair with the admAgent-config skill to fix configuration issues\n</tips>\n",
       "parameters": {
         "properties": {},
         "type": "object"
@@ -10,21 +10,59 @@
     },
     {
       "name": "admAgent_logs",
-      "description": "Query structured server and desktop JSONL logs; filters by source (server or desktop), level, session_id and turn.",
+      "description": "Read ADM's JSONL logs (default 50 entries, max 100). Use for provider, tool, LSP/MCP and loop failures.\n\n<usage>\n- Filters: since, level, evt (exact/glob), session, run, turn, source.\n- Default scope is the current session; raw/payload excluded, panic shows summary only.\n- Compact output: TIME LEVEL EVENT TRACE MESSAGE key=value...\n</usage>\n",
       "parameters": {
         "properties": {
-          "lines": {"description": "Maximum records (default 200, max 1000)", "type": "integer"},
-          "source": {"description": "Optional log source: server or desktop", "type": "string"},
-          "level": {"description": "Optional log level: DEBUG, INFO, WARN, ERROR", "type": "string"},
-          "session_id": {"description": "Optional session ID filter", "type": "string"},
-          "turn": {"description": "Optional turn/step filter", "type": "integer"}
+          "evt": {
+            "description": "Exact event names or globs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "format": {
+            "description": "compact|json",
+            "type": "string"
+          },
+          "level": {
+            "description": "debug|info|warn|error",
+            "type": "string"
+          },
+          "lines": {
+            "description": "Number of recent log entries to return (default 50, max 100)",
+            "type": "integer"
+          },
+          "run": {
+            "description": "Run trace filter",
+            "type": "string"
+          },
+          "session": {
+            "description": "Session trace filter",
+            "type": "string"
+          },
+          "since": {
+            "description": "Duration or RFC3339 lower bound",
+            "type": "string"
+          },
+          "source": {
+            "description": "auto|server|desktop|sidecar|panic|payload|all",
+            "type": "string"
+          },
+          "turn": {
+            "description": "Turn trace filter",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace filter",
+            "type": "string"
+          }
         },
         "type": "object"
       }
     },
     {
       "name": "agent",
-      "description": "Launch a new agent that has access to the following tools: lsp_symbols, lsp_definition, lsp_call_hierarchy, glob, grep, ls, sourcegraph, view. When you are searching for a keyword or file and are not confident that you will find the right match on the first try, use the agent tool to perform the search for you.\r\n",
+      "description": "Launch a new agent that has access to the following tools: lsp_symbols, lsp_definition, lsp_call_hierarchy, glob, grep, ls, sourcegraph, view. When you are searching for a keyword or file and are not confident that you will find the right match on the first try, use the agent tool to perform the search for you.\n",
       "parameters": {
         "properties": {
           "prompt": {
@@ -40,7 +78,7 @@
     },
     {
       "name": "agentic_fetch",
-      "description": "Fetch a URL or search the web using an AI sub-agent that can extract, summarize, and answer questions. Slower and costlier than fetch; use fetch for raw content or API responses.\r\n",
+      "description": "Fetch a URL or search the web using an AI sub-agent that can extract, summarize, and answer questions. Slower and costlier than fetch; use fetch for raw content or API responses.\n",
       "parameters": {
         "properties": {
           "prompt": {
@@ -60,7 +98,7 @@
     },
     {
       "name": "bash",
-      "description": "Execute shell commands; long-running commands automatically move to background and return a shell ID.\r\n\r\n<cross_platform>\r\nUses mvdan/sh interpreter (Bash-compatible on all platforms including Windows).\r\nUse forward slashes for paths: \"ls C:/foo/bar\" not \"ls C:\\foo\\bar\".\r\nOn Windows these ship built in: cat, chmod, cp, find, gzip, jq, ls, mkdir, mktemp, mv, rm, shasum, tar, touch, xargs. sed/awk/head/tail/wc come from PATH and are often missing - use `node -e` or the grep/view tools instead.\r\n</cross_platform>\r\n\r\n<execution_steps>\r\n1. Directory Verification: If creating directories/files, use LS tool to verify parent exists\r\n2. Security Check: Banned commands (alias, aria2c, axel, chrome, curl, curlie, firefox, http-prompt, httpie, links, lynx, nc, safari, scp, ssh, telnet, w3m, wget, xh, doas, su, sudo, apk, apt, apt-cache, apt-get, dnf, dpkg, emerge, home-manager, makepkg, opkg, pacman, paru, pkg, pkg_add, pkg_delete, portage, rpm, yay, yum, zypper, at, batch, chkconfig, crontab, fdisk, mkfs, mount, parted, service, systemctl, umount, firewall-cmd, ifconfig, ip, iptables, netstat, pfctl, route, ufw) return error - explain to user. Safe read-only commands execute without prompts\r\n3. Command Execution: Execute with proper quoting, capture output\r\n4. Auto-Background: Commands exceeding 1 minute (default, configurable via `auto_background_after`) automatically move to background and return shell ID\r\n5. Output Processing: Truncate if exceeds 30000 characters\r\n6. Return Result: Include errors, metadata with <cwd></cwd> tags\r\n</execution_steps>\r\n\r\n<usage_notes>\r\n- Command required, working_dir optional (defaults to current directory)\r\n- IMPORTANT: Use Grep/Glob/Agent tools instead of 'find'/'grep'. Use View/LS tools instead of 'cat'/'head'/'tail'/'ls'\r\n- Chain with ';' or '&&', avoid newlines except in quoted strings\r\n- Each command runs in independent shell (no state persistence between calls)\r\n- Prefer absolute paths over 'cd' (use 'cd' only if user explicitly requests)\r\n- Ripgrep (`rg`) is available; prefer it over `grep` for faster, more intuitive searching\r\n</usage_notes>\r\n\r\n<background_execution>\r\n- Set run_in_background=true (never append `&`) to run a command in a separate shell; it returns a shell ID - use job_output to read it and job_kill to stop it.\r\n- Background: servers (npm start, python -m http.server), watch/monitor tasks (npm run watch, tail -f), and anything that does not exit on its own.\r\n- Do NOT background: builds, test suites, git or file operations, short-lived scripts.\r\n</background_execution>\r\n\r\n<git>\r\nCommit and pull-request workflows live in the `git-commit` skill: call `view` on its location before running any `git commit` or `gh pr` command and follow it exactly.\r\nHard limits: never `git push`, never `git config`, no `-i`/interactive modes, no empty commits, rebase always with `-m`, and return an empty response when the user is reading tool output.\r\nCommit trailer to append verbatim (one blank line after the body): \"💘 Generated with admAgent\" \"Assisted-by: admAgent:{{model}}\"\r\n</git>\r\n\r\n<examples>\r\nGood: pytest /foo/bar/tests\r\nBad: cd /foo/bar && pytest tests\r\n</examples>\r\n",
+      "description": "Execute shell commands; long-running commands automatically move to background and return a shell ID.\n\n<cross_platform>\nUses mvdan/sh interpreter (Bash-compatible on all platforms including Windows).\nUse forward slashes for paths: \"ls C:/foo/bar\" not \"ls C:\\foo\\bar\".\nOn Windows these ship built in: cat, chmod, cp, find, gzip, jq, ls, mkdir, mktemp, mv, rm, shasum, tar, touch, xargs. sed/awk/head/tail/wc come from PATH and are often missing - use `node -e` or the grep/view tools instead.\n</cross_platform>\n\n<execution_steps>\n1. Directory Verification: If creating directories/files, use LS tool to verify parent exists\n2. Security Check: Banned commands (alias, aria2c, axel, chrome, curl, curlie, firefox, http-prompt, httpie, links, lynx, nc, safari, scp, ssh, telnet, w3m, wget, xh, doas, su, sudo, apk, apt, apt-cache, apt-get, dnf, dpkg, emerge, home-manager, makepkg, opkg, pacman, paru, pkg, pkg_add, pkg_delete, portage, rpm, yay, yum, zypper, at, batch, chkconfig, crontab, fdisk, mkfs, mount, parted, service, systemctl, umount, firewall-cmd, ifconfig, ip, iptables, netstat, pfctl, route, ufw) return error - explain to user. Safe read-only commands execute without prompts\n3. Command Execution: Execute with proper quoting, capture output\n4. Auto-Background: Commands exceeding 1 minute (default, configurable via `auto_background_after`) automatically move to background and return shell ID\n5. Output Processing: Truncate if exceeds 30000 characters\n6. Return Result: Include errors, metadata with <cwd></cwd> tags\n</execution_steps>\n\n<usage_notes>\n- Command required, working_dir optional (defaults to current directory)\n- IMPORTANT: Use Grep/Glob/Agent tools instead of 'find'/'grep'. Use View/LS tools instead of 'cat'/'head'/'tail'/'ls'\n- Chain with ';' or '&&', avoid newlines except in quoted strings\n- Each command runs in independent shell (no state persistence between calls)\n- Prefer absolute paths over 'cd' (use 'cd' only if user explicitly requests)\n- Ripgrep (`rg`) is available; prefer it over `grep` for faster, more intuitive searching\n</usage_notes>\n\n<background_execution>\n- Set run_in_background=true (never append `&`) to run a command in a separate shell; it returns a shell ID - use job_output to read it and job_kill to stop it.\n- Background: servers (npm start, python -m http.server), watch/monitor tasks (npm run watch, tail -f), and anything that does not exit on its own.\n- Do NOT background: builds, test suites, git or file operations, short-lived scripts. If one still auto-backgrounds (1 minute default, auto_background_after), wait for it with job_output(wait=true) rather than polling every few seconds.\n</background_execution>\n\n<git>\nCommit and pull-request workflows live in the `git-commit` skill: call `view` on its location before running any `git commit` or `gh pr` command and follow it exactly.\nHard limits: never `git push`, never `git config`, no `-i`/interactive modes, no empty commits, rebase always with `-m`, and return an empty response when the user is reading tool output.\nCommit trailer to append verbatim (one blank line after the body): \"💘 Generated with admAgent\" \"Assisted-by: admAgent:{{model}}\"\n</git>\n\n<examples>\nGood: pytest /foo/bar/tests\nBad: cd /foo/bar && pytest tests\n</examples>\n",
       "parameters": {
         "properties": {
           "auto_background_after": {
@@ -93,7 +131,7 @@
     },
     {
       "name": "download",
-      "description": "Download a URL directly to a local file (binary-safe, streaming, max 600s timeout); overwrites without warning. For reading content into context use fetch.\r\n",
+      "description": "Download a URL directly to a local file (binary-safe, streaming, max 600s timeout); overwrites without warning. For reading content into context use fetch.\n",
       "parameters": {
         "properties": {
           "file_path": {
@@ -118,7 +156,7 @@
     },
     {
       "name": "edit",
-      "description": "Edit a file by find-and-replace; can also create or delete content. Matching starts exact and falls back to whitespace-tolerant and fuzzy matching (the response notes when a fallback was used, so verify the result). Trailing newlines in `old_string` are ignored, and a match may start and end anywhere inside a line (no need to reproduce the whole line). For renames/moves use bash. For large edits use write.\r\n\r\nIMPORTANT — old_string must uniquely identify ONE location:\r\n- `old_string` has to match the file content exactly (including indentation and whitespace) and must appear EXACTLY ONCE in the file. If it appears more than once the edit is rejected with \"old_string appears multiple times\".\r\n- To guarantee uniqueness, include enough surrounding context — typically a few full lines before and after the change, not just the single line you are changing. Short snippets like `});`, `return null`, `}`, a lone import, or a common value (`true`, `0`, `\"local\"`) almost always match multiple places; expand them.\r\n- Only when you deliberately want to change every occurrence of an identical string, set `replace_all: true`.\r\n",
+      "description": "Edit a file by find-and-replace; can also create or delete content. Matching starts exact and falls back to whitespace-tolerant and fuzzy matching (the response notes when a fallback was used, so verify the result). Trailing newlines in `old_string` are ignored, and a match may start and end anywhere inside a line (no need to reproduce the whole line). For renames/moves use bash. For large edits use write.\n\nIMPORTANT — old_string must uniquely identify ONE location:\n- `old_string` has to match the file content exactly (including indentation and whitespace) and must appear EXACTLY ONCE in the file. If it appears more than once the edit is rejected with \"old_string appears multiple times\".\n- To guarantee uniqueness, include enough surrounding context — typically a few full lines before and after the change, not just the single line you are changing. Short snippets like `});`, `return null`, `}`, a lone import, or a common value (`true`, `0`, `\"local\"`) almost always match multiple places; expand them.\n- Only when you deliberately want to change every occurrence of an identical string, set `replace_all: true`.\n",
       "parameters": {
         "properties": {
           "file_path": {
@@ -148,7 +186,7 @@
     },
     {
       "name": "fetch",
-      "description": "Fetch raw content from a URL as text, markdown, or html (max 100KB); no AI processing. For analysis or extraction use agentic_fetch.\r\n",
+      "description": "Fetch raw content from a URL as text, markdown, or html (max 100KB); no AI processing. For analysis or extraction use agentic_fetch.\n",
       "parameters": {
         "properties": {
           "format": {
@@ -175,7 +213,7 @@
     },
     {
       "name": "glob",
-      "description": "Find files by name/pattern (glob syntax); max 100 results; skips hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor).\r\n\r\nUse it when you know (part of) a filename, extension or directory layout and want candidate paths, or want to scope a follow-up grep or view to a subtree.\r\n\r\nDo not use it when: you need file contents (use grep) or symbol semantics (use lsp_symbols), or you already know the exact file (read it with view).\r\n\r\nResults are capped, so they are NOT exhaustive (default sort is path, shortest first; sort=mtime returns the newest changes first). Stop once you have a handful of candidates - read them with view instead of globbing again with near-identical patterns. If two attempts return nothing, widen the path or drop the pattern's directory prefix rather than repeating the same call.\r\n",
+      "description": "Find files by name/pattern (glob syntax); max 100 results; skips hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor).\n\nUse it when you know (part of) a filename, extension or directory layout and want candidate paths, or want to scope a follow-up grep or view to a subtree.\n\nDo not use it when: you need file contents (use grep) or symbol semantics (use lsp_symbols), or you already know the exact file (read it with view).\n\nResults are capped, so they are NOT exhaustive (default sort is path, shortest first; sort=mtime returns the newest changes first). Stop once you have a handful of candidates - read them with view instead of globbing again with near-identical patterns. If two attempts return nothing, widen the path or drop the pattern's directory prefix rather than repeating the same call.\n",
       "parameters": {
         "properties": {
           "path": {
@@ -199,7 +237,7 @@
     },
     {
       "name": "grep",
-      "description": "Search file contents by regex or literal text. Returns matches grouped by file with line numbers (max 100; 5s timeout). Hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor) are always skipped.\r\n\r\nUse it when you know an exact identifier, string, date, error message or regex, or must list/verify occurrences (every TODO, every caller of a name).\r\n\r\nDo not use it when: you do not know the wording (inspect directories with ls/glob, or read the most likely file with view); you need type-level definitions, references or call chains (use lsp_symbols, lsp_definition, lsp_references, lsp_call_hierarchy instead); you already know the file (read it with view).\r\n\r\nResults are capped, so they are NOT exhaustive: never conclude \"there is nothing else\" from a short or truncated answer. Raise the cap with tools.grep.max_results in admAgent.json instead of repeating the query, and bound it: set path, include or file_types, use modified_after to skip stale code, use context to capture surrounding lines in the same call. Stop as soon as the evidence answers the question - read the one or two best hits with view rather than grepping again with synonyms.\r\n",
+      "description": "Search file contents by regex or literal text. Returns matches grouped by file with line numbers (max 100; 5s timeout). Hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor) are always skipped.\n\nUse it when you know an exact identifier, string, date, error message or regex, or must list/verify occurrences (every TODO, every caller of a name).\n\nDo not use it when: you do not know the wording (inspect directories with ls/glob, or read the most likely file with view); you need type-level definitions, references or call chains (use lsp_symbols, lsp_definition, lsp_references, lsp_call_hierarchy instead); you already know the file (read it with view).\n\nResults are capped, so they are NOT exhaustive: never conclude \"there is nothing else\" from a short or truncated answer. Raise the cap with tools.grep.max_results in admAgent.json instead of repeating the query, and bound it: set path, include or file_types, use modified_after to skip stale code, use context to capture surrounding lines in the same call. Stop as soon as the evidence answers the question - read the one or two best hits with view rather than grepping again with synonyms.\n",
       "parameters": {
         "properties": {
           "context": {
@@ -265,7 +303,7 @@
     },
     {
       "name": "job_kill",
-      "description": "Terminate a background shell process.\r\n\r\n<usage>\r\n- Provide the shell ID returned from a background bash execution\r\n- Cancels the running process and cleans up resources\r\n</usage>\r\n\r\n<features>\r\n- Stop long-running background processes\r\n- Clean up completed background shells\r\n- Immediately terminates the process\r\n</features>\r\n\r\n<tips>\r\n- Use this when you need to stop a background process\r\n- The process is terminated immediately (similar to SIGTERM)\r\n- After killing, the shell ID becomes invalid\r\n</tips>\r\n",
+      "description": "Terminate a background shell process.\n\n<usage>\n- Provide the shell ID returned from a background bash execution\n- Cancels the running process and cleans up resources\n</usage>\n\n<features>\n- Stop long-running background processes\n- Clean up completed background shells\n- Immediately terminates the process\n</features>\n\n<tips>\n- Use this when you need to stop a background process\n- The process is terminated immediately (similar to SIGTERM)\n- After killing, the shell ID becomes invalid\n</tips>\n",
       "parameters": {
         "properties": {
           "shell_id": {
@@ -281,26 +319,27 @@
     },
     {
       "name": "job_output",
-      "description": "Get stdout/stderr from a background shell by ID. By default, wait for completion (120 seconds; configurable from 1 to 300 via timeout). Set wait=false for a non-blocking snapshot. Completed jobs report elapsed runtime. If a job is still running after 5 minutes it may be a persistent process (server/watcher/REPL); inspect its output and use job_kill when appropriate. In one Agent turn, an identical blocking job_output poll for a still-running job is allowed up to 8 times; non-blocking snapshots and reads after completion are not counted.\r\n",
+      "description": "Get stdout/stderr from a background shell by ID. wait=true blocks until the shell finishes and returns as soon as it does (default budget 120s, raise with timeout_seconds up to 300) — use it once for finite jobs (builds, tests, installs) instead of polling every few seconds. For long-running processes (dev servers, watchers, REPLs) use wait=false to read progress so far and check again later; a job that has been running for minutes without finishing will not exit on its own, so do other work or job_kill it.\n",
       "parameters": {
         "properties": {
           "shell_id": {
             "description": "The ID of the background shell to retrieve output from",
             "type": "string"
           },
-          "wait": {
-            "description": "Block until completion by default; set false for a non-blocking snapshot",
-            "type": "boolean"
-          },
-          "timeout": {
-            "description": "Maximum seconds to wait when wait=true (default 120, range 1-300)",
+          "timeout_seconds": {
+            "description": "Max seconds to block when wait=true (default 120, max 300); ignored when wait=false",
             "maximum": 300,
-            "minimum": 1,
+            "minimum": 0,
             "type": "integer"
+          },
+          "wait": {
+            "description": "If true, block until the background shell completes or timeout_seconds elapses before returning output",
+            "type": "boolean"
           }
         },
         "required": [
-          "shell_id"
+          "shell_id",
+          "wait"
         ],
         "type": "object"
       }
@@ -441,27 +480,43 @@
     },
     {
       "name": "multiedit",
-      "description": "Apply multiple find-and-replace edits to a single file in one operation; edits run sequentially. Prefer over edit for multiple changes to the same file. Same matching rules as edit apply, including ignoring trailing newlines in `old_string` and allowing a match to start and end anywhere inside a line. For one replacement, the legacy root-level old_string/new_string pair is also accepted.\n",
+      "description": "Apply multiple find-and-replace edits to a single file in one operation; edits run sequentially. Prefer over edit for multiple changes to the same file. Same matching rules as edit apply, including ignoring trailing newlines in `old_string` and allowing a match to start and end anywhere inside a line.\n",
       "parameters": {
         "properties": {
           "edits": {
             "description": "Array of edit operations to perform sequentially on the file",
             "items": {
               "properties": {
-                "new_string": {"description": "The text to replace it with", "type": "string"},
-                "old_string": {"description": "The exact text to replace; must match exactly once", "type": "string"},
-                "replace_all": {"description": "Set true only to replace every occurrence of an identical old_string (default false).", "type": "boolean"}
+                "new_string": {
+                  "description": "The text to replace it with",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "The exact text to replace. Must match the file verbatim (including indentation) and appear EXACTLY ONCE — include several surrounding lines of context so it is unique, otherwise the edit is rejected as ambiguous.",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "description": "Set true only to replace every occurrence of an identical old_string (default false).",
+                  "type": "boolean"
+                }
               },
-              "required": ["old_string", "new_string"],
+              "required": [
+                "old_string",
+                "new_string"
+              ],
               "type": "object"
             },
             "type": "array"
           },
-          "file_path": {"description": "The absolute path to the file to modify", "type": "string"},
-          "new_string": {"description": "Replacement text for a single edit (legacy two-string form)", "type": "string"},
-          "old_string": {"description": "Exact text to replace for a single edit (legacy two-string form)", "type": "string"}
+          "file_path": {
+            "description": "The absolute path to the file to modify",
+            "type": "string"
+          }
         },
-        "required": ["file_path"],
+        "required": [
+          "file_path",
+          "edits"
+        ],
         "type": "object"
       }
     },
@@ -533,7 +588,7 @@
     },
     {
       "name": "view",
-      "description": "Read a file by path. Text files return line-numbered content (supports offset and line limit, default 200, max 200KB returned content section). Images (PNG/JPEG/GIF/WebP/BMP) are returned as images so you can actually look at them; text-only models get a vision-bridge description instead. Other binary formats cannot be read; use ls for directories.\r\n",
+      "description": "Read a file by path. Text files return line-numbered content (supports offset and line limit, default 200, max 200KB returned content section). Images (PNG/JPEG/GIF/WebP/BMP) are returned as images so you can actually look at them; text-only models get a vision-bridge description instead. Other binary formats cannot be read; use ls for directories.\n",
       "parameters": {
         "properties": {
           "file_path": {
@@ -557,7 +612,7 @@
     },
     {
       "name": "web_search",
-      "description": "Search the web via Bing; falls back to Bing's RSS endpoint when the HTML endpoint is rate-limited; returns titles, URLs, and snippets. Follow up with web_fetch to get full page content.\r\n",
+      "description": "Search the web via Bing; falls back to Bing's RSS endpoint when the HTML endpoint is rate-limited; returns titles, URLs, and snippets. Follow up with web_fetch to get full page content.\n",
       "parameters": {
         "properties": {
           "max_results": {
@@ -579,16 +634,20 @@
     },
     {
       "name": "write",
-      "description": "Create or overwrite a file with given content; auto-creates parent dirs. Cannot append. Read the file first to avoid conflicts. For surgical changes use edit or multiedit. Creating a file works too: use write for new files and go:embed placeholders, not bash redirection — a file created by bash has no read record, so the first write to it is rejected once.\n",
+      "description": "Create/overwrite a file; makes parent dirs. Cannot append. Read it first. Use edit/multiedit for changes; use write (not bash redirection) for new files/go:embed placeholders: a bash-created file has no read record, so its first write is rejected once.\n",
       "parameters": {
         "properties": {
           "content": {
-            "description": "The content to write to the file",
+            "description": "Content",
             "type": "string"
           },
           "file_path": {
-            "description": "The path to the file to write",
+            "description": "Path",
             "type": "string"
+          },
+          "overwrite": {
+            "description": "Only for files view cannot show in full.",
+            "type": "boolean"
           }
         },
         "required": [

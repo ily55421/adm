@@ -180,11 +180,16 @@ func (s *Server) handleSummarize(w http.ResponseWriter, r *http.Request, ws *wor
 
 // summarize 压缩一个会话：生成摘要消息 → 钉入 pinned 前缀 → 标记旧消息已压缩。
 func (ws *workspace) summarize(ctx context.Context, sessionID string) error {
+	return ws.summarizeInternal(ctx, sessionID, false)
+}
+
+// summarizeInternal 复用摘要流程；allowBusy 供 Agent 主循环在运行中触发自动压缩。
+func (ws *workspace) summarizeInternal(ctx context.Context, sessionID string, allowBusy bool) error {
 	st := ws.sum
 	if st == nil {
 		return errSummarizeNothing
 	}
-	if ws.agent != nil && ws.agent.IsBusy(sessionID) {
+	if !allowBusy && ws.agent != nil && ws.agent.IsBusy(sessionID) {
 		return errSessionBusy
 	}
 	// 冷却：先打时间戳再干活（失败路径同样受冷却保护，与原版一致）。
@@ -255,7 +260,7 @@ func (ws *workspace) summarize(ctx context.Context, sessionID string) error {
 	}
 	ws.broker.Publish("message", "created", summaryMsg)
 
-	llm := NewLLMClient(prov.BaseURL, prov.APIKey, sel.Model)
+	llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, sel.Model, agentProxyURL(ws.config))
 
 	var sections []string
 	for _, m := range prev {
@@ -292,6 +297,9 @@ func (ws *workspace) summarize(ctx context.Context, sessionID string) error {
 	}
 
 	anchors := extractAnchors(old)
+	if err := ws.syncProjectMemory(sessionID, anchors); err != nil {
+		slog().Printf("WARN project memory sync failed: err_type=%T", err)
+	}
 	factsEnabled := ws.config.OptionsBool("fact_block", true)
 	prefix := pinnedSummaryPrefix(anchors, minTurn, maxTurn, factsEnabled)
 
@@ -520,6 +528,29 @@ var (
 	decisionKeywords   = []string{"决定", "采用", "选定", "方案是", "decided", "we will use", "chose "}
 )
 
+func splitAnchorSentences(text string) []string {
+	var out []string
+	var sentence strings.Builder
+	flush := func() {
+		value := strings.TrimSpace(sentence.String())
+		if value != "" {
+			out = append(out, value)
+		}
+		sentence.Reset()
+	}
+	for _, r := range text {
+		switch r {
+		case '.', '!', '?', '。', '！', '？', '\n', '\r':
+			flush()
+		default:
+			sentence.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+
+}
+
 // extractAnchors 抽取目标/约束/决策锚点（确定性、上限 8 条）。
 func extractAnchors(old []StoredMessage) []summaryAnchor {
 	var out []summaryAnchor
@@ -548,17 +579,17 @@ func extractAnchors(old []StoredMessage) []summaryAnchor {
 		if len(out) == 0 {
 			add("goal", text) // 目标：第一条可压缩 user 文本（实测行为）
 		}
-		for _, line := range strings.Split(text, "\n") {
-			lower := strings.ToLower(line)
+		for _, sentence := range splitAnchorSentences(text) {
+			lower := strings.ToLower(sentence)
 			for _, kw := range constraintKeywords {
 				if strings.Contains(lower, kw) {
-					add("constraint", line)
+					add("constraint", sentence)
 					break
 				}
 			}
 			for _, kw := range decisionKeywords {
 				if strings.Contains(lower, kw) {
-					add("decision", line)
+					add("decision", sentence)
 					break
 				}
 			}
@@ -726,48 +757,13 @@ func (ws *workspace) runRecall(sessionID string, args map[string]any) (string, b
 	if maxResults > 8 {
 		maxResults = 8
 	}
-	terms := recallTerms(query)
-	type scored struct {
-		entry archivedEntry
-		score int
-	}
-	var hits []scored
-	for _, e := range entries {
-		if len(terms) == 0 {
-			hits = append(hits, scored{entry: e})
-			continue
-		}
-		text := strings.ToLower(e.Text)
-		score := 0
-		for _, term := range terms {
-			if strings.Contains(text, term) {
-				score++
-			}
-		}
-		if score > 0 {
-			hits = append(hits, scored{entry: e, score: score})
-		}
-	}
+	hits := rankRecallEntries(entries, recallQueryVariants(query, ""), maxResults, recallLiveSummary(ws, sessionID), true)
 	if len(hits) == 0 {
 		return "no archived history matched.", false
 	}
-	// 得分优先，同分按编号升序（稳定、可复现）
-	for i := 1; i < len(hits); i++ {
-		for j := i; j > 0; j-- {
-			if hits[j].score > hits[j-1].score ||
-				(hits[j].score == hits[j-1].score && hits[j].entry.Turn < hits[j-1].entry.Turn) {
-				hits[j], hits[j-1] = hits[j-1], hits[j]
-				continue
-			}
-			break
-		}
-	}
-	if len(hits) > maxResults {
-		hits = hits[:maxResults]
-	}
 	var b strings.Builder
-	for _, h := range hits {
-		fmt.Fprintf(&b, "#%d (%s): %s\n", h.entry.Turn, h.entry.Role, firstLine(h.entry.Text, 400))
+	for _, hit := range hits {
+		fmt.Fprintf(&b, "#%d (%s): %s\n", hit.Entry.Turn, hit.Entry.Role, firstLine(hit.Entry.Text, 400))
 	}
 	return strings.TrimRight(b.String(), "\n"), false
 }
