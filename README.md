@@ -64,9 +64,9 @@ ADM 不只是模型启动器，还内置了开箱即用的 **Agent 工作台**�
 | 目录 | 说明 |
 | --- | --- |
 | `src/` + `src-tauri/` | Tauri 桌面端（原生 JS 前端 + Rust 后端） |
-| `admAgent/` | Go 编写共享后端服务与 TUI，两端共用同一 server |
-| `doc/` | 服务端 API 文档、llama-server 参数说明、方案文档 |
-| `scripts/` | 构建、签名、图标等工具脚本 |
+| `server/` | ADMX Agent server Go 源码；Tauri 构建时编译为 sidecar |
+| `doc/` | 服务端 API 文档、构建说明与方案文档 |
+| `scripts/` | 源码服务构建、签名、图标等工具脚本 |
 | `website/` | 营销网站 |
 
 ---
@@ -79,9 +79,10 @@ ADM 不只是模型启动器，还内置了开箱即用的 **Agent 工作台**�
 | --- | --- | --- |
 | [Rust](https://www.rust-lang.org/tools/install) | stable | Tauri 后端编译 |
 | [Node.js](https://nodejs.org/) | 22+ | 前端工具链 |
+| [Go](https://go.dev/dl/) | 版本见 `server/go.mod` | 构建源码 Agent server sidecar |
 | [pnpm](https://pnpm.io/) | 9+ | 包管理器（不要使用 npm / yarn） |
 
-> Windows 还需安装 [Visual Studio C++ 生成工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（MSVC）；macOS 需安装 Xcode Command Line Tools（`xcode-select --install`）。
+> Windows 还需安装 C++ 生成工具与 Go。默认脚本目标为 MSVC；若按本仓库验证的 GNU NSIS 配方构建，另需 GNU Rust target 和 WinLibs。
 
 ### 开发调试
 
@@ -96,16 +97,18 @@ pnpm tauri dev
 pnpm typecheck
 ```
 
-前端为原生 HTML/CSS/JS（无框架、无打包工具），源码位于 `src/`，修改后刷新即生效；Rust 后端源码位于 `src-tauri/src/`。
+前端为原生 HTML/CSS/JS（无框架、无打包工具），源码位于 `src/`，修改后刷新即生效；Rust 后端源码位于 `src-tauri/src/`，Agent 服务端源码位于 `server/`。
 
-`admAgent` 为 Go 项目，在 `admAgent/` 目录下单独构建：
-
-```bash
-go build ./...                          # 编译检查
-go test ./internal/... -count=1         # 单元测试
+```powershell
+Push-Location .\server
+try {
+  go test ./... -count=1
+} finally {
+  Pop-Location
+}
 ```
 
-编译产物会写入 `adm-binaries/`，桌面端构建时由 `scripts/prepare-agent-binary.mjs` 自动选版并打进安装包。
+Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 会调用 `scripts/build-agent-server.mjs`，按目标平台从 `server/` 编译服务端 sidecar；不下载或选取 `adm-binaries` 中的官方预编译二进制。
 
 ### 生产构建
 
@@ -130,24 +133,21 @@ pnpm release:macos     # = tauri:build:macos + sign:macos
 
 # macOS 用户提示「已损坏」时的修复脚本
 pnpm fix:macos
-
-# 推送最新 admAgent 二进制到 adm-binaries 仓库
-pnpm agent:push
 ```
 
-### CI 自动发布
+Tauri 的构建钩子会调用 `scripts/build-agent-server.mjs`，按当前 target 从 `server/` 源码编译随包交付的服务端；不会从 `adm-binaries/` 选取官方预编译二进制。CI release tag 同样先安装 Go，再运行 Tauri 构建。
 
-CI 配置见 `.github/workflows/build.yml`，推送 `v*` 标签即自动构建并发布 GitHub Release（Windows `x64-setup.exe` + macOS `aarch64.dmg`，均含自签名）：
+CI 配置见 `.github/workflows/build.yml`，推送 `v0.8.5` 等 `v*` 标签即自动构建并发布 GitHub Release。CI 会从本仓库 `server/` 编译 sidecar，不 checkout `adm-binaries`。
 
 ```bash
-git tag v0.7.3
-git push origin v0.7.3
+git tag v0.8.5
+git push origin v0.8.5
 ```
 
 ### 运行要求
 
 - **LLM（GGUF）**：任意支持 llama.cpp 的平台；图片生成模型需要 **Windows + NVIDIA 显卡 + Docker Desktop**（依赖 WSL2 与 nvidia-container-toolkit），应用会提前检测并给出明确原因。
-- **admAgent**：随安装包内置，Windows / macOS / Linux 均可运行。
+- **Agent server**：从本仓库 `server/` 源码构建并随 Tauri 安装包内置，通过本地命名管道/Unix socket 通信。
 
 ---
 

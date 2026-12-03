@@ -166,9 +166,33 @@ pwsh -File scripts/server-baseline.ps1 -OutFile doc/admx-server-baseline.json
 | `app` | productName / version / identifier / git HEAD 与脏文件清单 | 桌面端换代 |
 | `sidecar` | `adm-binaries` 包名·字节数·SHA256，打包二进制字节数·SHA256，`go version -m` 的模块路径 / 伪版本 / go 版本 | 交付服务端换代 |
 | `installed` | 安装实例 exe 字节数·SHA256·产品版本，sidecar SHA256 及「是否等于打包源」 | 覆盖安装是否真的落地 |
-| `embeddedServer` / `parityBaseline` | `desktop/internal/server` 文件数与内容树 SHA256、`capture-parity.ps1` 与 `parity_test.go` 的 SHA256、文档记录的 61 步 0 差异口径 | 冻结还原实现或对拍口径变了 |
+| `embeddedServer` / `parityBaseline` | `server/`（原 `desktop/internal/server`，2026-11-26 迁入本仓库）文件数与内容树 SHA256、`capture-parity.ps1` 与 `parity_test.go` 的 SHA256、文档记录的 61 步 0 差异口径 | 服务端 Go 源码或对拍口径变了（键名为兼容历史快照保留 `embedded*`） |
 
-对比方式：服务端更新（换 `adm-binaries` 包，或内嵌还原实现继续演进）后重跑同一脚本到 `$env:PI_SCRATCH_DIR`，
+对比方式：服务端更新（换 `adm-binaries` 包，或 `server/` 源码继续演进）后重跑同一脚本到 `$env:PI_SCRATCH_DIR`，
 与仓库里的 JSON 逐字段 diff。脚本的目录树哈希按「相对路径:文件 SHA256」排序拼接后再取 SHA256，不依赖 mtime。
 包名 `0.4.7` 与模块伪版本 `v0.4.8-0.20261123042035-0a9d8a6c6be1+dirty` 必须分开看：前者是打包脚本选包的版本号，
 后者才是二进制真实来源（`go version -m`）。
+
+**落点变更（2026-11-26）**：原生 GUI 目录 `desktop/` 退场后，服务端 Go 源码已迁入本仓库 `server/`
+（独立模块 `github.com/ily55421/adm/server`，依赖版本沿用原模块、去掉 GUI 框架），两个脚本默认指向 `<repo>/server`，
+可用 `-ServerRoot` 改指别处。迁入时 `*.go`/`*.json` 内容树 SHA256 与迁移前一致（`638a8210…`），
+差分实跑 `steps=61 differences=0 order-only=4 whitelisted=2`。
+在没有 `LOCALAPPDATA` 的 shell（如某些 agent 执行环境）里跑 `go` 需先设 `GOCACHE`，并且要把 `LOCALAPPDATA`/`HOME`
+指到隔离目录，否则测试或基准脚本会读写真实配置（踩过的坑：直接沿用真实 `LOCALAPPDATA` 等于拿用户配置跑测试）。
+
+## 模型下拉与云端模型管理同源修复 + 覆盖安装（2026-11-26，ADMX 0.8.4 第四次覆盖）
+
+- **修复内容**：Agent 顶栏模型下拉的云端列表改为与「云端模型管理」页同源——只取 `list_cloud_providers` 的 admAgent.json `providers`（每个 provider 一条），不再用 `/v1/workspaces/{id}/providers` 快照展开 `models`：服务端会把 provider `base_url` 的 `/models` 探测结果并入快照（同一 provider 可返回几十个模型），且快照是否含某 provider 还受加载状态影响（实测重启后 `step5preview` 暂不在快照而端点正常），二者都会让下拉与管理页不一致。可用性不再做前置过滤，选到服务端未加载的 provider 时由 `switchModel` 报错兜底；`/providers` 快照仍用于重复 model 自愈。改动见 `src/views/agent/model.js:updateModelDropdown`，约定见 [agent-settings.md](agent-settings.md)。
+- **类型检查与构建**：`pnpm typecheck` 通过；GNU 配方 `pnpm tauri build --target x86_64-pc-windows-gnu --bundles nsis` 退出码 0（`Finished release profile in 1m 04s`，仅既有 `.rsrc merge failure` 警告）。产物 `bundle/nsis/ADMX_0.8.4_x64-setup.exe` 23,850,942 字节（SHA256 `4AD6E7CD…`）；主程序 43,338,517 字节（构建 SHA256 `9EA25E1E…`）。
+- **覆盖安装**：覆盖前把配置与旧主程序备份到当次 PI scratch `before-update/`，按 `ExecutablePath` 精确匹配后 `taskkill /T /F` 结束 `%LOCALAPPDATA%\ADMX` 的 ADMX + sidecar 进程树，`Start-Process <setup> /S -Wait` 退出码 0。安装后主程序与构建产物仍只差 3 字节（offset 23911723–23911725，即已核实的 NSIS `BUNDLE_TYPE_*` 标记）；`admAgent.exe` 哈希 `FBFC2311…` 与打包源一致；`config.json`（`BE7B07A5…`）与 `admAgent.json`（`F6853FCE…`）安装前后哈希一致。注：`config.json` 的 `agent_default_provider` 在两次安装之间的运行期由 `zaizaiauto/zai/zai_auto` 变为 `18888`（伴随全局 admAgent.json `model` 写为 `18888:18888`），属应用运行期切换，非安装器改动。
+- **安装版验证**：临时 CDP（`WEBV2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9224`，仅进程级环境）分离启动后读取真实 DOM：模型下拉 6 条云模型 `18888 / codely-basic / deepseek-flash / MiniMax-M3.1-Flash / step-5-preview / zai/zai_auto`，与 `#/cloud` 页面卡片逐项一致，`stepaudio-* / wan3.0-* / swe-2 / step-3.7-flash` 等探测模型不再出现；状态栏含「就绪」，当前模型按钮显示 `zai/zai_auto`。
+- **重启收尾**：验证后以普通方式 `Invoke-CimMethod Win32_Process Create` 分离启动，`ADMX.exe` + `admAgent.exe` 常驻，9224 端口已关闭；真实窗口（类名 `Tauri Window`，标题 `ADMX`）UIA 读到「就绪」。
+
+## ADMX 0.8.5 GNU NSIS 覆盖安装验证（2026-12-03）
+
+- **类型检查与构建**：`pnpm typecheck` 通过；使用 `stable-x86_64-pc-windows-gnu` + WinLibs 执行 `pnpm tauri build --target x86_64-pc-windows-gnu --bundles nsis`，退出码 0。产物 `ADMX_0.8.5_x64-setup.exe` 为 14,660,282 字节（SHA256 `068014A2…`）；构建主程序为 42,195,414 字节（SHA256 `FD23AA91…`）。仅有既有 `.rsrc merge failure: multiple non-default manifests` 警告。
+- **服务端来源**：`beforeBuildCommand` 从本仓库 `server/` 编译 `admxAgent-x86_64-pc-windows-gnu.exe`（15,151,616 字节，SHA256 `A9CDAAF2…`），安装后为 `%LOCALAPPDATA%\ADMX\admxAgent.exe`，哈希与源码构建产物一致；运行进程也是该路径。旧 `%LOCALAPPDATA%\ADMX\admAgent.exe` 仅作为既有文件保留，运行进程数为 0。
+- **覆盖与配置保留**：覆盖前将主程序、sidecar、旧 sidecar、`config.json`、安装目录和全局 `admAgent.json` 备份到 PI scratch。首次静默安装退出码 0 后，发现一个无主的旧 `admxAgent.exe server` 仍运行，安装目录 sidecar 哈希未变；结束该精确路径进程并重跑同一安装器后退出码 0，sidecar 才与构建源一致。最终 `config.json`（`5AA308A1…`）、安装目录 `admAgent.json`（`F6853FCE…`）、全局 `admAgent.json` 安装前哈希（`820655A3…`）和配置备份均在安装器执行前后保持不变。
+- **主程序差异**：安装版 `ADMX.exe` 为 42,195,414 字节、产品版本 0.8.5（SHA256 `E4D00B5F…`），与构建主程序仅 3 字节不同，位置 offset `22844267–22844269`，属于 NSIS `BUNDLE_TYPE_*` 标记。
+- **安装版验证**：通过 `Invoke-CimMethod Win32_Process Create` 分离启动；真实 `Tauri Window` / `ADMX` UIA 状态为「就绪」，无「停止」按钮，输入框已启用。运行 sidecar SHA256 与本仓库源码构建值一致；旧 `admAgent.exe` 未启动。未开启临时 CDP，9224 端口无监听；本次未发送真实模型请求。
+- **首次启动配置补默认项**：安装前后配置核对是在启动应用前完成。首次启动后，全局 `admAgent.json` 增加缺失的 `options.compact.enabled` 默认字段（382 → 447 字节）；结构化比较确认原有字段路径和值及 provider 列表不变，桌面 `config.json` 哈希仍未变化。

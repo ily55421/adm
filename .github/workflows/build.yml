@@ -43,11 +43,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Checkout admAgent binaries
-        uses: actions/checkout@v5
+      - name: Setup Go for source server
+        uses: actions/setup-go@v6
         with:
-          repository: autoDeploymentModel/adm-binaries
-          path: adm-binaries
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

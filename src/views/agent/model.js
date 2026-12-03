@@ -80,77 +80,69 @@ export async function switchModel(providerKey, displayName, ctxLen) {
 
 // 刷新 agentInfo（带序号竞态保护：并发请求只应用最后一次发起的结果，
 // 避免 run_complete 的旧响应把切换模型后的 agentInfo 覆盖回旧模型）
-export async function refreshAgentInfo() {
-  if (!S.serverInfo || !S.serverInfo.workspace_id) return null;
-  var seq = ++S.agentInfoSeq;
-  try {
-    var info = await api("GET", "/v1/workspaces/" + S.serverInfo.workspace_id + "/agent");
-    if (seq !== S.agentInfoSeq) return null; // 已有更新的请求，丢弃旧响应
-    store.setAgentInfo(S.serverInfo.workspace_id, info);
-    if (info && info.model && info.model.context_window) {
-      store.setContextUsage(S.serverInfo.workspace_id, S.contextUsage.used, info.model.context_window, S.contextUsage.estimated);
-      updateContextUsage();
-    }
-    updateModelBtn();
-    return info;
-  } catch (_) { return null; }
+	export async function refreshAgentInfo(workspaceIdOverride) {
+	var workspaceId = workspaceIdOverride || (S.serverInfo && S.serverInfo.workspace_id);
+	if (!workspaceId) return null;
+	var seq = ++S.agentInfoSeq;
+	try {
+		var info = await api("GET", "/v1/workspaces/" + workspaceId + "/agent");
+		if (S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId) return null;
+		if (seq !== S.agentInfoSeq) return null;
+		store.setAgentInfo(workspaceId, info);
+		if (info && info.model && info.model.context_window) {
+			store.setContextUsage(workspaceId, S.contextUsage.used, info.model.context_window, S.contextUsage.estimated);
+			updateContextUsage();
+		}
+		updateModelBtn();
+		return info;
+	} catch (_) { return null; }
 }
 
 // 从 admAgent 服务端拉取完整 provider 列表（含编译内置的 provider，
 // admAgent.json 里没有、仅 CLI 能看到的内置模型也在其中）
-export async function refreshServerProviders() {
-  if (!S.serverInfo || !S.serverInfo.workspace_id) return false;
-  var url = "/v1/workspaces/" + S.serverInfo.workspace_id + "/providers";
-  try {
-    var list = await api("GET", url);
-    if (!Array.isArray(list)) return false;
-    // 自愈历史脏数据：旧版添加云端模型时把完整 provider（含 models 数组）同时写进了
-    // 服务端数据配置与 admAgent.json，两文件合并时数组被拼接，同一模型出现两次。
-    // 检测到 ADM 管理的 provider 存在重复 model id 时，从服务端数据配置移除该
-    // models 数组（模型定义以 admAgent.json 为准，/config/remove 会自动重载），再重取一次快照。
-    if (await cleanupDuplicatedProviderModels(list)) {
-      var relist = await api("GET", url);
-      if (Array.isArray(relist)) list = relist;
-    }
-    S.serverProviders = list;
-    S.serverProvidersLoaded = true;
-    // 服务端快照中已出现的 provider 已完成确认，可解除待同步状态
-    Object.keys(S.pendingProviderKeys).forEach(function(key) {
-      if (list.some(function(sp) { return sp && sp.id === key; })) delete S.pendingProviderKeys[key];
-    });
-    return true;
-  } catch (_) {
-    return false; // 拉取失败时保留最后一次已确认快照
-  }
+export async function refreshServerProviders(workspaceIdOverride) {
+	var workspaceId = workspaceIdOverride || (S.serverInfo && S.serverInfo.workspace_id);
+	if (!workspaceId) return false;
+	var url = "/v1/workspaces/" + workspaceId + "/providers";
+	try {
+		var list = await api("GET", url);
+		if (!Array.isArray(list)) return false;
+		if (await cleanupDuplicatedProviderModels(list, workspaceId)) {
+			var relist = await api("GET", url);
+			if (Array.isArray(relist)) list = relist;
+		}
+		if (S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId) return false;
+		S.serverProviders = list;
+		S.serverProvidersLoaded = true;
+		Object.keys(S.pendingProviderKeys).forEach(function(key) {
+			if (list.some(function(provider) { return provider && provider.id === key; })) delete S.pendingProviderKeys[key];
+		});
+		return true;
+	} catch (_) { return false; }
 }
 
-// 检测并清理 /providers 快照里同一 provider 下重复的 model id（仅限 ADM 管理的
-// 云端 provider，避免误动内置 provider）。返回是否执行过清理。
-async function cleanupDuplicatedProviderModels(list) {
-  var cleaned = false;
-  for (var i = 0; i < list.length; i++) {
-    var sp = list[i];
-    if (!sp || !Array.isArray(sp.models)) continue;
-    if (!S.providers.some(function(p) { return p.key === sp.id; })) continue;
-    var seen = {};
-    var hasDup = sp.models.some(function(m) {
-      if (!m || !m.id) return false;
-      if (seen[m.id]) return true;
-      seen[m.id] = true;
-      return false;
-    });
-    if (!hasDup) continue;
-    try {
-      await api("POST", "/v1/workspaces/" + S.serverInfo.workspace_id + "/config/remove", {
-        scope: 0, key: "providers." + sp.id + ".models"
-      });
-      cleaned = true;
-    } catch (e) {
-      console.warn("[agent] 清理重复 provider models 失败:", sp.id, e);
-    }
-  }
-  return cleaned;
+async function cleanupDuplicatedProviderModels(list, workspaceId) {
+	var cleaned = false;
+	for (var i = 0; i < list.length; i++) {
+		var provider = list[i];
+		if (!provider || !Array.isArray(provider.models)) continue;
+		if (!S.providers.some(function(item) { return item.key === provider.id; })) continue;
+		var seen = {};
+		var hasDup = provider.models.some(function(model) {
+			if (!model || !model.id) return false;
+			if (seen[model.id]) return true;
+			seen[model.id] = true;
+			return false;
+		});
+		if (!hasDup) continue;
+		try {
+			await api("POST", "/v1/workspaces/" + workspaceId + "/config/remove", { scope: 0, key: "providers." + provider.id + ".models" });
+			cleaned = true;
+		} catch (e) { console.warn("[agent] 清理重复 provider models 失败:", provider.id, e); }
+	}
+	return cleaned;
 }
+
 
 // 把前端 providerKey（"local" / "local:xxx" / "provider/model" / 云端 provider key）解析成
 // admAgent /config/model 接口需要的 { provider, model }
@@ -211,56 +203,28 @@ export function updateModelDropdown() {
   });
   dropdown.appendChild(localItem);
 
-  // 云端模型：运行中服务只信任 /providers 已确认快照（含 admAgent 内置模型，一个 provider 可能多个 model）；
-  // 仅在没有 serverInfo 的离线状态下回退 admAgent.json 列表
+  // 云端模型：与「云端模型管理」页同源，只列 admAgent.json 中已管理的 provider
+  // （每个 provider 一条，名称/模型ID/上下文/多模态取 models[0] 或回退值，
+  //  数据由 list_cloud_providers 提供，两处逐项一致）。
+  // 不用服务端 /providers 快照展开：运行中的服务会把 provider.base_url 的
+  // /models 探测结果并入快照（同一 provider 可能返回几十个模型），下拉因此
+  // 列出管理页没有的条目。快照也不作为可用性过滤依据——它是否包含某 provider
+  // 受服务端加载状态影响（实测重启后 step5preview 暂不在快照里，而 8894
+  // 端点正常），按它过滤会让下拉比管理页少条目。可用性交由 switchModel 报错兜底。
   var cloudEntries = [];
-  if (S.serverProvidersLoaded) {
-    var seenKeys = {};
-    S.serverProviders.forEach(function(sp) {
-      if (!sp || sp.id === "local") return;
-      if (isHiddenBuiltinModel(sp.id, sp.name)) return;
-      (Array.isArray(sp.models) ? sp.models : []).forEach(function(m) {
-        if (!m || !m.id) return;
-        if (isHiddenBuiltinModel(m.id, m.name)) return;
-        var key = sp.id + "/" + m.id;
-        // 兼容尚未自愈的历史重复数据：同一 provider/model 只展示一条
-        if (seenKeys[key]) return;
-        seenKeys[key] = true;
-        cloudEntries.push({
-          key: key,
-          providerId: sp.id,
-          name: m.name || m.id,
-          context_window: m.context_window || 0,
-          supports_images: m.supports_images === true,
-        });
-      });
-    });
-    // 成功取得服务端快照后只展示服务端已确认条目；磁盘存在但热同步失败的 provider
-    // 仍可在设置列表中管理，但不得进入模型下拉触发不可用配置。
-  } else if (!S.serverInfo) {
-    // 仅在没有运行中服务时回退磁盘配置；服务存在但快照请求失败时不展示未经确认的云端模型。
-    S.providers.forEach(function(p) {
-      if (S.pendingProviderKeys[p.key]) return;
-      // 磁盘配置下 model_id 取的是 providers.<key>.models[0]（见 list_cloud_providers），
-      // 离线态只能启动该模型，故命中即隐藏整个 provider 行；快照路径按单模型粒度过滤。
-      if (isHiddenBuiltinModel(p.key, p.model_id || "", p.name || "")) return;
-      cloudEntries.push({ key: p.key, providerId: p.key, name: p.name, context_window: p.context_window || 0, supports_images: p.supports_images === true });
-    });
-  }
-
-  // 同一 provider 下模型数（用于旧格式选中态兼容：旧设置只存 provider key）
-  var providerModelCount = {};
-  cloudEntries.forEach(function(c) {
-    providerModelCount[c.providerId] = (providerModelCount[c.providerId] || 0) + 1;
+  S.providers.forEach(function(p) {
+    if (S.pendingProviderKeys[p.key]) return;
+    // 磁盘配置下 model_id 取的是 providers.<key>.models[0]（见 list_cloud_providers），
+    // 每个 provider 只能启动该模型，故命中即隐藏整个 provider 行。
+    if (isHiddenBuiltinModel(p.key, p.model_id || "", p.name || "")) return;
+    cloudEntries.push({ key: p.key, providerId: p.key, name: p.name, context_window: p.context_window || 0, supports_images: p.supports_images === true });
   });
 
-  // 按名称排序，避免服务端 provider 遍历顺序不稳定导致列表位置每次刷新都变化
-  cloudEntries.sort(function(a, b) { return a.name.localeCompare(b.name); });
-
+  // 保持 S.providers 的原顺序（Rust 侧按 provider key 序列出），与云端模型管理页一致
   cloudEntries.forEach(function(p) {
     var item = document.createElement("div");
-    var isSelected = currentProvider === p.key ||
-      (currentProvider === p.providerId && providerModelCount[p.providerId] === 1);
+    // 选中态与管理页 renderList 一致：兼容旧设置里的 "provider/model" 复合 key
+    var isSelected = currentProvider === p.key || currentProvider.indexOf(p.key + "/") === 0;
     item.className = "model-item" + (isSelected ? " selected" : "");
     var ctxStr = p.context_window ? formatTokens(p.context_window) : "";
     item.innerHTML = '<span class="model-item-name">☁ ' + escapeHtml(p.name) + (p.supports_images ? ' 📷' : '') + '</span>' +

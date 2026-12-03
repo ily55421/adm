@@ -1,0 +1,637 @@
+{
+  "tools": [
+    {
+      "name": "admAgent_info",
+      "description": "Get ADM（Auto Deploy Model）'s current runtime state: active model, provider, LSP/MCP status, skills, hooks, permissions, and disabled tools. No parameters needed.\r\n\r\n<usage>\r\n- Shows active model and provider, LSP/MCP server status, skills,\r\n  hooks, permissions mode, disabled tools, and key options\r\n- Use when diagnosing why something isn't working (missing diagnostics,\r\n  provider errors, MCP disconnections)\r\n- No parameters needed — always returns the full current state\r\n</usage>\r\n\r\n<tips>\r\n- Check [lsp] and [mcp] sections for service health\r\n- Check [providers] to see which providers are enabled and available\r\n- Check [skills] to see which skills are available and whether they have been\r\n  loaded this session\r\n- Check [hooks] to see which hook events are configured and whether the\r\n  hook runner is active\r\n- Pair with the admAgent-config skill to fix configuration issues\r\n</tips>\r\n",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "admAgent_logs",
+      "description": "Query structured server and desktop JSONL logs; filters by source (server or desktop), level, session_id and turn.",
+      "parameters": {
+        "properties": {
+          "lines": {"description": "Maximum records (default 200, max 1000)", "type": "integer"},
+          "source": {"description": "Optional log source: server or desktop", "type": "string"},
+          "level": {"description": "Optional log level: DEBUG, INFO, WARN, ERROR", "type": "string"},
+          "session_id": {"description": "Optional session ID filter", "type": "string"},
+          "turn": {"description": "Optional turn/step filter", "type": "integer"}
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent",
+      "description": "Launch a new agent that has access to the following tools: lsp_symbols, lsp_definition, lsp_call_hierarchy, glob, grep, ls, sourcegraph, view. When you are searching for a keyword or file and are not confident that you will find the right match on the first try, use the agent tool to perform the search for you.\r\n",
+      "parameters": {
+        "properties": {
+          "prompt": {
+            "description": "The task for the agent to perform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agentic_fetch",
+      "description": "Fetch a URL or search the web using an AI sub-agent that can extract, summarize, and answer questions. Slower and costlier than fetch; use fetch for raw content or API responses.\r\n",
+      "parameters": {
+        "properties": {
+          "prompt": {
+            "description": "The prompt describing what information to find or extract",
+            "type": "string"
+          },
+          "url": {
+            "description": "The URL to fetch content from (optional - if not provided, the agent will search the web)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "bash",
+      "description": "Execute shell commands; long-running commands automatically move to background and return a shell ID.\r\n\r\n<cross_platform>\r\nUses mvdan/sh interpreter (Bash-compatible on all platforms including Windows).\r\nUse forward slashes for paths: \"ls C:/foo/bar\" not \"ls C:\\foo\\bar\".\r\nOn Windows these ship built in: cat, chmod, cp, find, gzip, jq, ls, mkdir, mktemp, mv, rm, shasum, tar, touch, xargs. sed/awk/head/tail/wc come from PATH and are often missing - use `node -e` or the grep/view tools instead.\r\n</cross_platform>\r\n\r\n<execution_steps>\r\n1. Directory Verification: If creating directories/files, use LS tool to verify parent exists\r\n2. Security Check: Banned commands (alias, aria2c, axel, chrome, curl, curlie, firefox, http-prompt, httpie, links, lynx, nc, safari, scp, ssh, telnet, w3m, wget, xh, doas, su, sudo, apk, apt, apt-cache, apt-get, dnf, dpkg, emerge, home-manager, makepkg, opkg, pacman, paru, pkg, pkg_add, pkg_delete, portage, rpm, yay, yum, zypper, at, batch, chkconfig, crontab, fdisk, mkfs, mount, parted, service, systemctl, umount, firewall-cmd, ifconfig, ip, iptables, netstat, pfctl, route, ufw) return error - explain to user. Safe read-only commands execute without prompts\r\n3. Command Execution: Execute with proper quoting, capture output\r\n4. Auto-Background: Commands exceeding 1 minute (default, configurable via `auto_background_after`) automatically move to background and return shell ID\r\n5. Output Processing: Truncate if exceeds 30000 characters\r\n6. Return Result: Include errors, metadata with <cwd></cwd> tags\r\n</execution_steps>\r\n\r\n<usage_notes>\r\n- Command required, working_dir optional (defaults to current directory)\r\n- IMPORTANT: Use Grep/Glob/Agent tools instead of 'find'/'grep'. Use View/LS tools instead of 'cat'/'head'/'tail'/'ls'\r\n- Chain with ';' or '&&', avoid newlines except in quoted strings\r\n- Each command runs in independent shell (no state persistence between calls)\r\n- Prefer absolute paths over 'cd' (use 'cd' only if user explicitly requests)\r\n- Ripgrep (`rg`) is available; prefer it over `grep` for faster, more intuitive searching\r\n</usage_notes>\r\n\r\n<background_execution>\r\n- Set run_in_background=true (never append `&`) to run a command in a separate shell; it returns a shell ID - use job_output to read it and job_kill to stop it.\r\n- Background: servers (npm start, python -m http.server), watch/monitor tasks (npm run watch, tail -f), and anything that does not exit on its own.\r\n- Do NOT background: builds, test suites, git or file operations, short-lived scripts.\r\n</background_execution>\r\n\r\n<git>\r\nCommit and pull-request workflows live in the `git-commit` skill: call `view` on its location before running any `git commit` or `gh pr` command and follow it exactly.\r\nHard limits: never `git push`, never `git config`, no `-i`/interactive modes, no empty commits, rebase always with `-m`, and return an empty response when the user is reading tool output.\r\nCommit trailer to append verbatim (one blank line after the body): \"💘 Generated with admAgent\" \"Assisted-by: admAgent:{{model}}\"\r\n</git>\r\n\r\n<examples>\r\nGood: pytest /foo/bar/tests\r\nBad: cd /foo/bar && pytest tests\r\n</examples>\r\n",
+      "parameters": {
+        "properties": {
+          "auto_background_after": {
+            "description": "Seconds to wait before automatically moving the command to a background job (default: 60)",
+            "type": "integer"
+          },
+          "command": {
+            "description": "The command to execute",
+            "type": "string"
+          },
+          "description": {
+            "description": "A brief description of what the command does, try to keep it under 30 characters or so",
+            "type": "string"
+          },
+          "run_in_background": {
+            "description": "Set to true (boolean) to run this command in the background. Use job_output to read the output later.",
+            "type": "boolean"
+          },
+          "working_dir": {
+            "description": "The working directory to execute the command in (defaults to current directory)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "download",
+      "description": "Download a URL directly to a local file (binary-safe, streaming, max 600s timeout); overwrites without warning. For reading content into context use fetch.\r\n",
+      "parameters": {
+        "properties": {
+          "file_path": {
+            "description": "The local file path where the downloaded content should be saved",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Optional timeout in seconds (max 600)",
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL to download from",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "file_path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "edit",
+      "description": "Edit a file by find-and-replace; can also create or delete content. Matching starts exact and falls back to whitespace-tolerant and fuzzy matching (the response notes when a fallback was used, so verify the result). Trailing newlines in `old_string` are ignored, and a match may start and end anywhere inside a line (no need to reproduce the whole line). For renames/moves use bash. For large edits use write.\r\n\r\nIMPORTANT — old_string must uniquely identify ONE location:\r\n- `old_string` has to match the file content exactly (including indentation and whitespace) and must appear EXACTLY ONCE in the file. If it appears more than once the edit is rejected with \"old_string appears multiple times\".\r\n- To guarantee uniqueness, include enough surrounding context — typically a few full lines before and after the change, not just the single line you are changing. Short snippets like `});`, `return null`, `}`, a lone import, or a common value (`true`, `0`, `\"local\"`) almost always match multiple places; expand them.\r\n- Only when you deliberately want to change every occurrence of an identical string, set `replace_all: true`.\r\n",
+      "parameters": {
+        "properties": {
+          "file_path": {
+            "description": "The absolute path to the file to modify",
+            "type": "string"
+          },
+          "new_string": {
+            "description": "The text to replace it with",
+            "type": "string"
+          },
+          "old_string": {
+            "description": "The exact text to replace. Must match the file verbatim (including indentation) and appear EXACTLY ONCE — include several surrounding lines of context so it is unique, otherwise the edit is rejected as ambiguous.",
+            "type": "string"
+          },
+          "replace_all": {
+            "description": "Set true only to replace every occurrence of an identical old_string (default false)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "fetch",
+      "description": "Fetch raw content from a URL as text, markdown, or html (max 100KB); no AI processing. For analysis or extraction use agentic_fetch.\r\n",
+      "parameters": {
+        "properties": {
+          "format": {
+            "description": "The format to return the content in (text, markdown, or html)",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Optional timeout in seconds (max 120)",
+            "maximum": 120,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL to fetch content from",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "format"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "glob",
+      "description": "Find files by name/pattern (glob syntax); max 100 results; skips hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor).\r\n\r\nUse it when you know (part of) a filename, extension or directory layout and want candidate paths, or want to scope a follow-up grep or view to a subtree.\r\n\r\nDo not use it when: you need file contents (use grep) or symbol semantics (use lsp_symbols), or you already know the exact file (read it with view).\r\n\r\nResults are capped, so they are NOT exhaustive (default sort is path, shortest first; sort=mtime returns the newest changes first). Stop once you have a handful of candidates - read them with view instead of globbing again with near-identical patterns. If two attempts return nothing, widen the path or drop the pattern's directory prefix rather than repeating the same call.\r\n",
+      "parameters": {
+        "properties": {
+          "path": {
+            "description": "The directory to search in. Defaults to the current working directory.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "The glob pattern to match files against",
+            "type": "string"
+          },
+          "sort": {
+            "description": "Result order: path (shortest paths first, default) or mtime (newest first).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "grep",
+      "description": "Search file contents by regex or literal text. Returns matches grouped by file with line numbers (max 100; 5s timeout). Hidden files and common build directories (.admAgent, .git, .idea, .vscode, __pycache__, bin, bower_components, build, coverage, dist, generated, jspm_packages, logs, node_modules, obj, out, target, vendor) are always skipped.\r\n\r\nUse it when you know an exact identifier, string, date, error message or regex, or must list/verify occurrences (every TODO, every caller of a name).\r\n\r\nDo not use it when: you do not know the wording (inspect directories with ls/glob, or read the most likely file with view); you need type-level definitions, references or call chains (use lsp_symbols, lsp_definition, lsp_references, lsp_call_hierarchy instead); you already know the file (read it with view).\r\n\r\nResults are capped, so they are NOT exhaustive: never conclude \"there is nothing else\" from a short or truncated answer. Raise the cap with tools.grep.max_results in admAgent.json instead of repeating the query, and bound it: set path, include or file_types, use modified_after to skip stale code, use context to capture surrounding lines in the same call. Stop as soon as the evidence answers the question - read the one or two best hits with view rather than grepping again with synonyms.\r\n",
+      "parameters": {
+        "properties": {
+          "context": {
+            "description": "Lines of context shown before and after each match (0-10, default 0); larger values are clamped to 10.",
+            "maximum": 10,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file_types": {
+            "description": "Restrict to file types such as [\"go\"] or [\"ts\",\"tsx\"]. Uses ripgrep's type names; requires ripgrep on PATH.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include": {
+            "description": "File pattern to include in the search (e.g. \"*.js\", \"*.{ts,tsx}\")",
+            "type": "string"
+          },
+          "literal_text": {
+            "description": "If true, the pattern will be treated as literal text with special regex characters escaped. Default is false.",
+            "type": "boolean"
+          },
+          "max_per_file": {
+            "description": "Maximum matches returned per file (default 20).",
+            "type": "integer"
+          },
+          "modified_after": {
+            "description": "Only include files modified after this time: a duration (30m, 24h, 7d) or an RFC3339 timestamp.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The directory to search in. Defaults to the current working directory.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "The regex pattern to search for in file contents",
+            "type": "string"
+          },
+          "preview": {
+            "description": "Output detail: lines (default), paths (only file paths, no match text) or full (no per-line truncation). Unknown values fall back to lines.",
+            "enum": [
+              "lines",
+              "paths",
+              "full"
+            ],
+            "type": "string"
+          },
+          "sort": {
+            "description": "Result order: mtime (newest first, default) or path.",
+            "enum": [
+              "mtime",
+              "path"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "job_kill",
+      "description": "Terminate a background shell process.\r\n\r\n<usage>\r\n- Provide the shell ID returned from a background bash execution\r\n- Cancels the running process and cleans up resources\r\n</usage>\r\n\r\n<features>\r\n- Stop long-running background processes\r\n- Clean up completed background shells\r\n- Immediately terminates the process\r\n</features>\r\n\r\n<tips>\r\n- Use this when you need to stop a background process\r\n- The process is terminated immediately (similar to SIGTERM)\r\n- After killing, the shell ID becomes invalid\r\n</tips>\r\n",
+      "parameters": {
+        "properties": {
+          "shell_id": {
+            "description": "The ID of the background shell to terminate",
+            "type": "string"
+          }
+        },
+        "required": [
+          "shell_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "job_output",
+      "description": "Get stdout/stderr from a background shell by ID. By default, wait for completion (120 seconds; configurable from 1 to 300 via timeout). Set wait=false for a non-blocking snapshot. Completed jobs report elapsed runtime. If a job is still running after 5 minutes it may be a persistent process (server/watcher/REPL); inspect its output and use job_kill when appropriate. In one Agent turn, an identical blocking job_output poll for a still-running job is allowed up to 8 times; non-blocking snapshots and reads after completion are not counted.\r\n",
+      "parameters": {
+        "properties": {
+          "shell_id": {
+            "description": "The ID of the background shell to retrieve output from",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Block until completion by default; set false for a non-blocking snapshot",
+            "type": "boolean"
+          },
+          "timeout": {
+            "description": "Maximum seconds to wait when wait=true (default 120, range 1-300)",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shell_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "ls",
+      "description": "List files and directories as a tree; max 1000 files.\n\nUse it when:\n- you are new to a workspace and need the layout, or\n- you want to confirm that a directory or file exists before reading it.\n\nDo not use it when:\n- you know (part of) a filename (use glob, which is cheaper on large trees), or\n- you need file contents (use grep or view).\n\nKeep depth small: start at the top level and descend into the one or two directories that matter instead of listing the whole tree again. If a listing is truncated, pick a narrower path rather than raising the limit.\n",
+      "parameters": {
+        "properties": {
+          "depth": {
+            "description": "The maximum depth to traverse",
+            "type": "integer"
+          },
+          "ignore": {
+            "description": "List of glob patterns to ignore",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "The path to the directory to list (defaults to current working directory)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_call_hierarchy",
+      "description": "Show the call hierarchy for a symbol — either incoming calls (who calls this) or outgoing calls (what does this call). Uses LSP call hierarchy protocol for accurate, language-aware results. Returns a tree showing callers/callees with file paths and line numbers.\n",
+      "parameters": {
+        "properties": {
+          "direction": {
+            "description": "Either 'incoming' (who calls this) or 'outgoing' (what does this call)",
+            "enum": [
+              "incoming",
+              "outgoing"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "The directory to search in. Defaults to the current working directory.",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "The symbol name to show call hierarchy for",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "direction"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_definition",
+      "description": "Find the definition of a symbol by name via LSP. Prefer this over `grep` for finding where something is defined: it is language-aware and skips matches in comments, strings, and partial identifiers. Returns the file path, line number, and surrounding context. Complements lsp_references (which finds usages).\n",
+      "parameters": {
+        "properties": {
+          "path": {
+            "description": "The directory to search in. Defaults to the current working directory.",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "The symbol name to find the definition of",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_diagnostics",
+      "description": "Get LSP errors, warnings, and hints for a file or the whole project.\n",
+      "parameters": {
+        "properties": {
+          "file_path": {
+            "description": "The path to the file to get diagnostics for (leave empty for project diagnostics)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_references",
+      "description": "Find all references to a symbol by name via LSP; more accurate than grep for code symbols.\n",
+      "parameters": {
+        "properties": {
+          "path": {
+            "description": "The directory to search in. Use a directory/file to narrow down the symbol search. Defaults to the current working directory.",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "The symbol name to search for (e.g., function name, variable name, type name)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_restart",
+      "description": "Restart one or all LSP clients by name; use when diagnostics are stale or the LSP is unresponsive.",
+      "parameters": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "lsp_symbols",
+      "description": "List document symbols (functions, types, methods, etc.) for a file via LSP. Returns a structured outline showing symbol names, kinds, and line ranges. Use this before editing unfamiliar files to understand structure, or to find the exact symbol name for `lsp_replace_symbol`.\n",
+      "parameters": {
+        "properties": {
+          "file_path": {
+            "description": "The path to the file to get symbols with",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "multiedit",
+      "description": "Apply multiple find-and-replace edits to a single file in one operation; edits run sequentially. Prefer over edit for multiple changes to the same file. Same matching rules as edit apply, including ignoring trailing newlines in `old_string` and allowing a match to start and end anywhere inside a line. For one replacement, the legacy root-level old_string/new_string pair is also accepted.\n",
+      "parameters": {
+        "properties": {
+          "edits": {
+            "description": "Array of edit operations to perform sequentially on the file",
+            "items": {
+              "properties": {
+                "new_string": {"description": "The text to replace it with", "type": "string"},
+                "old_string": {"description": "The exact text to replace; must match exactly once", "type": "string"},
+                "replace_all": {"description": "Set true only to replace every occurrence of an identical old_string (default false).", "type": "boolean"}
+              },
+              "required": ["old_string", "new_string"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "file_path": {"description": "The absolute path to the file to modify", "type": "string"},
+          "new_string": {"description": "Replacement text for a single edit (legacy two-string form)", "type": "string"},
+          "old_string": {"description": "Exact text to replace for a single edit (legacy two-string form)", "type": "string"}
+        },
+        "required": ["file_path"],
+        "type": "object"
+      }
+    },
+    {
+      "name": "sourcegraph",
+      "description": "Search code across PUBLIC GitHub repositories via Sourcegraph; supports regex, language/repo/file filters, and symbol search (max 20 results).\n\nUse it when:\n- the question is about how other projects implement something, or\n- a dependency's source is not in the workspace.\n\nNever use it to decide what the local workspace contains: it cannot see local files. Use grep, glob or the lsp_* tools for anything local, and web_search for prose documentation.\n\nIf two queries return nothing relevant, change the question (another library or symbol name, or an explicit language filter) instead of repeating the same search.\n",
+      "parameters": {
+        "properties": {
+          "context_window": {
+            "description": "The context around the match to return (default: 10 lines)",
+            "type": "integer"
+          },
+          "count": {
+            "description": "Optional number of results to return (default: 10, max: 20)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "The Sourcegraph search query",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Optional timeout in seconds (max 120)",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "todos",
+      "description": "Manage a structured task list for multi-step work; each task has pending/in_progress/completed state. Keep exactly one task in_progress at a time. Skip for simple or single-step tasks.\n\n**CRITICAL - update status as work progresses:** set a task `in_progress` when you start it (and the previous one back to `pending`), and set it `completed` immediately after that work is done, before starting the next item. Before your final answer, make sure every finished item is marked completed - the UI shows \"N/Total\" and leaving finished items pending makes it look like nothing was done.\n\n**Write back after EVERY item, never in one batch at the end.** The list is the live progress panel: one write-back at the end of the turn shows 0/N for the whole run. Always send the FULL list (every item, unchanged ones included) on each call.\n\nExample - item 1 of 3 is done, item 2 is starting:\n{\"todos\":[{\"content\":\"Read the module\",\"status\":\"completed\",\"active_form\":\"Reading the module\"},{\"content\":\"Apply the change\",\"status\":\"in_progress\",\"active_form\":\"Applying the change\"},{\"content\":\"Run the tests\",\"status\":\"pending\",\"active_form\":\"Running the tests\"}]}\n",
+      "parameters": {
+        "properties": {
+          "todos": {
+            "description": "The updated todo list",
+            "items": {
+              "properties": {
+                "active_form": {
+                  "description": "Present continuous form (e.g., 'Running tests')",
+                  "type": "string"
+                },
+                "content": {
+                  "description": "What needs to be done (imperative form)",
+                  "type": "string"
+                },
+                "status": {
+                  "description": "Task status: pending, in_progress, or completed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "content",
+                "status",
+                "active_form"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "todos"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "view",
+      "description": "Read a file by path. Text files return line-numbered content (supports offset and line limit, default 200, max 200KB returned content section). Images (PNG/JPEG/GIF/WebP/BMP) are returned as images so you can actually look at them; text-only models get a vision-bridge description instead. Other binary formats cannot be read; use ls for directories.\r\n",
+      "parameters": {
+        "properties": {
+          "file_path": {
+            "description": "The path to the file to read",
+            "type": "string"
+          },
+          "limit": {
+            "description": "The number of lines to read (defaults to 200)",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "The line number to start reading from (0-based)",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "web_search",
+      "description": "Search the web via Bing; falls back to Bing's RSS endpoint when the HTML endpoint is rate-limited; returns titles, URLs, and snippets. Follow up with web_fetch to get full page content.\r\n",
+      "parameters": {
+        "properties": {
+          "max_results": {
+            "description": "Maximum number of results to return (default: 10, max: 20)",
+            "maximum": 20,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "description": "The search query to find information on the web",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "write",
+      "description": "Create or overwrite a file with given content; auto-creates parent dirs. Cannot append. Read the file first to avoid conflicts. For surgical changes use edit or multiedit. Creating a file works too: use write for new files and go:embed placeholders, not bash redirection — a file created by bash has no read record, so the first write to it is rejected once.\n",
+      "parameters": {
+        "properties": {
+          "content": {
+            "description": "The content to write to the file",
+            "type": "string"
+          },
+          "file_path": {
+            "description": "The path to the file to write",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "recall",
+      "description": "Search this session's ARCHIVED history: content that was compressed out of the working context by summarization (earlier discussion, decisions, tool outputs, code snippets).\n\nPick ONE action per call:\n- query: keyword search (e.g. \"redis cache\"), ranked; 5 results per page.\n- range: [from, to] — archived entries #from..#to in order, 20 per page (add page:2 for more).\n- expand: [N, ...] — those entries' full text, capped at ~1200 tokens each (max 5). When an entry is longer, the result says so.\n\n#N is the session-global entry number shown in the summary's [Session Facts] block, in\nreferences like (#1253), and as \"#N\" in recall results. Use range/expand to read exactly\nwhat a summary reference points at instead of guessing search terms.\n\nUse it whenever you are unsure about something discussed EARLIER in this session that is no longer visible: a decision and its reasons, an exact file path, an error message, a value, or a step already performed. Prefer querying this tool over guessing or re-deriving.\n\nResults are historical snapshots and may be outdated; if they conflict with the current conversation or code state, trust the current state. Returns nothing when no archived content matches.",
+      "parameters": {
+        "properties": {
+          "expand": {
+            "description": "#N values whose full text to return (max 5, ~1200 tokens each). Use the numbers from summary references like (#1253).",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "max_results": {
+            "description": "Maximum number of archived entries a query returns (1-8, default 5)",
+            "type": "integer"
+          },
+          "page": {
+            "description": "Page number (1-based) for range results. Default 1.",
+            "type": "integer"
+          },
+          "query": {
+            "description": "What to look for in the archived session history (topic, symbol, file path, error text, decision...)",
+            "type": "string"
+          },
+          "range": {
+            "description": "[from, to]: read archived entries #from..#to in order, 20 per page. Use #N values from summary references.",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

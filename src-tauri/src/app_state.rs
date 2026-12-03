@@ -54,6 +54,8 @@ pub struct AppState {
     pub agent_sessions: Mutex<HashMap<String, AgentServerSession>>,
     /// 当前激活的 workspace ID（用于微信路由等需要"当前 tab"的场景）
     pub active_workspace_id: Mutex<Option<String>>,
+    /// 上一个激活的 workspace；切换时与当前 workspace 一同保留 SSE。
+    pub previous_workspace_id: Mutex<Option<String>>,
     /// admAgent server 启停单飞锁
     pub agent_start_lock: tokio::sync::Mutex<()>,
     /// config.json 读-改-写 互斥锁（防止前端操作与微信端指令并发写 config.json 互相覆盖）
@@ -90,6 +92,7 @@ impl AppState {
             agent_http_client: Mutex::new(None),
             agent_sessions: Mutex::new(HashMap::new()),
             active_workspace_id: Mutex::new(None),
+            previous_workspace_id: Mutex::new(None),
             agent_start_lock: tokio::sync::Mutex::new(()),
             config_write_lock: std::sync::Mutex::new(()),
             model_running: Mutex::new(false),

@@ -184,28 +184,22 @@ export async function sendMessageWithFiles(text, files, target) {
  *  @param {{sessionId: string, workspaceId: string}|null=} expectedTarget 程序化发送的目标会话/工作区（批次泵用） */
 async function sendText(overrideText, filesOverride, expectedTarget) {
   log.debug("SEND", "sendMessage: isSending=" + S.isSending + " convId=" + S.currentConvId + " activeRun=" + (S.activeRun ? S.activeRun.sessionId : "null") + " queuedRun=" + (S.queuedRun ? S.queuedRun.sessionId : "null"));
-  // 程序化发送（PDF 批次泵）：批次转换/等待期间用户可能切换会话或工作区，
-  // 目标变化则直接放弃（剩余批次由 pdf_batch 终止），绝不发进当前其它会话
+  var initialWorkspaceId = S.serverInfo && S.serverInfo.workspace_id;
+  if (!initialWorkspaceId) return { ok: false, reason: "server_not_ready" };
   if (expectedTarget && (S.currentConvId !== expectedTarget.sessionId ||
-      !!(expectedTarget.workspaceId && S.serverInfo && S.serverInfo.workspace_id && S.serverInfo.workspace_id !== expectedTarget.workspaceId))) {
+      !!(expectedTarget.workspaceId && expectedTarget.workspaceId !== initialWorkspaceId))) {
     log.debug("SEND", "sendText: 目标会话/工作区已变化，放弃程序化发送");
     return { ok: false, reason: "target_changed" };
   }
-  // 当前会话「排队中」（本会话已发出的轮次排在自身/前一轮之后）→ 点击发送 = 取消排队；
-  // 若当前会话并未排队，点击发送 = 正常发新消息（同目录多会话并行时直接并行开跑）
+
   var isCurrentQueued = !!(S.queuedRun && S.queuedRun.sessionId === S.currentConvId);
   if (isCurrentQueued && filesOverride == null) {
-    // 取消排队：清除当前会话已发出、尚未开始执行的轮次；正在执行的运行不受影响
     try {
       await api("POST", "/v1/workspaces/" + S.queuedRun.workspaceId + "/agent/sessions/" + S.queuedRun.sessionId + "/prompts/clear");
-    } catch (e) {
-      reportError(e, { prefix: _t("取消排队失败: ") });
-      return;
-    }
+    } catch (e) { reportError(e, { prefix: _t("取消排队失败: ") }); return; }
     var cancelWsId = S.queuedRun.workspaceId;
     var cancelSessionId = S.queuedRun.sessionId;
     store.clearQueuedRun(cancelWsId, cancelSessionId);
-    // 本工作区已无任何运行在飞时才整体回到就绪态（其它会话可能仍在并行运行）
     if (!S.isSending) {
       clearSendSafetyTimer();
       updateStatusBar("ready", null, S.contextUsage.used);
@@ -214,29 +208,27 @@ async function sendText(overrideText, filesOverride, expectedTarget) {
     renderConversationList();
     return;
   }
-  // 当前会话正在手动压缩：压缩会改写会话历史，期间发送会被服务端排队到压缩
-  // 结束之后（消息迟迟不出现），且该轮会被挂在压缩请求上互相连带取消。压缩
-  // 期间禁止发送：发送按钮已由 compact.js 禁用，这里兜住 Enter / 程序化发送
-  // 等入口（上方排队取消分支不受影响）
+
   var sendTargetSessionId = expectedTarget ? expectedTarget.sessionId : S.currentConvId;
   if (isCompacting(sendTargetSessionId)) {
     showWarning(_t("正在压缩上下文，请稍候再发送"));
     return { ok: false, reason: "compacting" };
   }
-  // 折叠插入（中途插入）：当前会话正在运行，再发送 = 不带 run_id 发给服务端，
-  // 服务端在下一步边界把它折叠进当前轮（不是排队等本轮结束、也不取消本轮）；
-  // 不重开 run、不改运行统计、不重设续跑预算，仅新增一条待插入的用户消息。
-  // 决策模式例外：决策轮是服务端的独立单次执行（不能折叠进普通轮），因此
-  // 强制走排队路径（带 run_id），会话忙时排队而不是插入。
   var decisionMode = filesOverride != null ? "text" : getActiveDecisionMode();
   if (!S.currentConvId) {
     var input = /** @type {HTMLTextAreaElement} */ (document.getElementById("agent-input"));
     var newConvText = (overrideText != null ? String(overrideText) : (input.value || "")).trim();
     if (!newConvText && S.pendingFiles.length === 0) return;
     try { await newConversation(); } catch (_) { return; }
+    if (S.activeWsId !== initialWorkspaceId || !S.serverInfo || S.serverInfo.workspace_id !== initialWorkspaceId) {
+      return { ok: false, reason: "workspace_changed" };
+    }
     if (!S.currentConvId) return;
   }
-  // 发送前固定运行身份（工作区/会话）：折叠判定、并发闸门、运行登记与停止目标
+  if (S.activeWsId !== initialWorkspaceId || !S.serverInfo || S.serverInfo.workspace_id !== initialWorkspaceId) {
+    return { ok: false, reason: "workspace_changed" };
+  }
+
   // 全部基于这里的快照——后续模型重载（await reloadAgentConfig）、附件落盘、PDF
   // 转换期间用户切换会话/工作区，都不得改变本条消息的目标。折叠判定尤其必须与
   // 目标会话取自同一时刻，否则会对着切换后的新会话发出"折叠插入"（无 run_id、

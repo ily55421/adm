@@ -18,6 +18,8 @@
 
 ## 运行态交互约定
 
+- **底部 Tab 可在调用期间切换**：Agent 在 `#agent-view-root` 首次挂载后保留实例，离开只 `suspend` 并隐藏 / 禁止焦点进入容器，返回 `resume`；不可按 `agentBusy` 全局阻拦。SSE、运行完成兜底和自动续跑继续接收 / 处理，保留工作区、会话、输入草稿与附件；后台 `renderMessages` 暂停消息 DOM 对齐并停止轮级计时，滚动回调和自动滚底跳过隐藏容器，避免零高度布局覆盖浏览位置。返回补绘最新状态、重算聊天区高度和发送 / 停止按钮，并刷新其它页面修改的配置、模型和工具列表；不得重建 client、重发初始化或重复绑定监听。快速切回原路由也要解除淡出态。
+
 - **同目录多会话并行**（桌面端，`agent_concurrent_sessions` **默认关**，需在 Agent 设置→基础设置里手动开启；并发上限 3）：服务端运行态本就按会话隔离（`activeRequests`/`messageQueue`/`cancelMark`/`sessionMu` 均以 sessionID 为键），并行无需服务端改动，由桌面端状态模型与开关控制。`store.js` 按会话登记运行：`runs`（sessionId→活动运行）、`queued`（sessionId→排队轮次数组，FIFO）；`S.activeRun`/`S.queuedRun`/`S.runStats` 是 `currentConvId` 的**派生视图**（沿用旧语义=「当前打开会话的运行」），`S.isSending`=「本工作区有任一运行在飞」，`S.runs` 供会话列表/状态栏标识（workspace 状态池快照会带上 `runs`，切回工作区即恢复）。`run_complete` 只注销发起它的会话（`store.handleSSEEvent` → `completeRun(wsId, sessionId, runId)`，run_id 不匹配= 迟到的旧事件直接丢弃，避免误清新一轮），非当前会话的完成只刷新列表（`sse.js` 用处理前快照 `ctx.prevRuns` 判定归属）。开关与上限在**附件/PDF 转换之前**判定（否则已转换的 PDF 批次会被静默丢弃）；关闭时其它会话运行期间拒绝新会话发送（旧的"跨会话排队"是客户端假象——服务端早就并发跑了）；同会话内不可折叠的轮次（决策轮/分批发送）仍登记为 `queued`。写冲突护栏：`edit`/`write` 的读后写守卫跨会话天然生效（mtime > 本会话 lastRead 即要求重读），撤销入口在并行运行期间被前端拦下（服务端 undo 是整仓库回滚）。服务端侧防护已落地（admAgent：`SessionAgent.ActiveSessionIDs` + `coordinator.Undo` 并发拒绝、`internal/agent/tools/filelock.go` 按路径写锁、`filetracker.RecordWrite/LastWriteBy` + 写前跨会话提示），详见 `doc/admAgent-parallel-sessions-file-guards.md`；admAgent 改动需重编译推送 sidecar 才在 ADM 生效。
 
 ### 新增服务端接口入口（ADMX 0.8.4 / sidecar 包名 0.4.7）
@@ -25,7 +27,7 @@
 - **Bang shell**：用户输入 `!command` 直调 `POST /agent/sessions/{sid}/shell`，以会话消息显示命令、输出和退出码；若工作区任一会话正在运行，则拒绝执行以避免并行文件写。`!!` 前缀继续作为普通 Agent 提示。
 - **排队提示**：同会话消息排队后查询 `/prompts/queued` + `/prompts/list`；服务端 run queue 已实现时才返回实际排队列表，UI 不应把“已发送”误写成“排队”。
 - **会话数据 tab**：在侧栏会话页签读取当前会话 filetracker/read-files 与历史快照，并读取工作区用户消息；“记录已读”按钮按快照文件路径调用 `/filetracker/read`。用户消息列表是工作区范围，不是当前会话范围。
-- **退出时回收 client**：`DELETE /clients/{client_id}` 只在应用真正退出的 Rust `kill_agent_session` 生命周期调用。Agent 视图切换到设置/技能页会触发 `unmount`，不等于应用退出，不得在那里回收。
+- **退出时回收 client**：`DELETE /clients/{client_id}` 只在应用真正退出的 Rust `kill_agent_session` 生命周期调用。Agent 切换到设置 / 云端模型 / 技能页只隐藏，不触发 `unmount`；即使未来真正卸载视图，也不等于应用退出，不得在那里回收 client。
 - **MCP/LSP runtime controls**：工具面板按钮调用 MCP refresh/read/get-prompt/docker 与 LSP stop/restart/diagnostics。Managed LSP catalog/doctor/jobs 为 sidecar v0.4.7 扩展路由；安装/修复先取 plan，再明确显示服务版本/来源/许可证并由用户确认后发送 `confirm:true`；卸载和任务取消同样二次确认。不要在面板加载或后台刷新时自动安装、修复、卸载或取消。
 - **边界**：`/v1/analytics/events` 不由 ADMX 上报；hooks 是 sidecar 内部 hooks，不存在 `/v1/hooks` 端点；`/v1/models*` 当前由桌面 Rust 模型管理链路处理，不调用 sidecar TUI/CLI 模型路由。
 - **左侧栏 = 工作区分组树**（`agent/ws_tree.js`，2026-11 起替代旧的「工作目录下拉 + 平铺会话列表」）：结构为 `工作区 <计数> [＋添加目录]` 头部 + 可折叠工作区行（彩色首字母头像，悬停 `＋`新建会话 / `🗑`清除全部(仅激活) / `✕`移除(非默认)）+ 嵌套缩进的会话行（状态点：运行中绿点脉冲 > 排队黄点 > 当前会话蓝点 > 灰点；每组默认展开前 `PREVIEW_COUNT=8` 条，超出折叠为「还有 N 个」）。关键约定：
@@ -35,6 +37,12 @@
   - **目录右键菜单**：右键目录行（或聚焦后按 `Shift+F10` / 菜单键）显示真实目录路径与「打开文件夹」，经 Tauri `open_workdir_folder` 打开对应文件夹；不切换工作区、不创建会话。菜单位置限制在窗口内，Esc、Tab、点击外部、滚动、失焦、窗口缩放及视图卸载均清理菜单和监听；失败走 `reportError`。
   - **树刷新与可读性**：目录/会话行的操作按钮始终占位，仅改变透明度，避免悬停挤压标题；会话有缩进引导线和完整标题提示。按目录、会话标题、当前选择及运行态计算渲染签名，无变化保留 DOM，有变化保留树滚动位置及目录/会话行焦点。Enter/空格支持展开目录与选择会话。
   - **消息与输入区样式**：侧栏默认 272px，窄窗口 248px；消息轮容器、正文、输入区使用现有主题变量和一致圆角/留白，工具栏允许换行，系统减少动态效果偏好会缩短动画。
+
+- **工作区会话按目录恢复**（`session.js` + `workspace.js`）：`admx_last_session_by_workdir_v1` 以规范化目录路径记住每个目录上次打开的会话；切换时先恢复 Store 快照并立即切换 Rust 当前 workspace / 微信跟随会话，再异步拉取列表与消息。首次发送才创建会话；空目录在服务端成功返回空列表后保持“选择或创建会话”，不预建空记录。
+- **列表和详情响应必须验证归属**：会话列表请求按 workspace token 丢弃旧响应；`selectConversation` 的详情/消息响应和错误分支同时检查 request sequence、active workspace 与 current session。`current-session` POST 串行化，避免 A→B→A 的迟到 IPC 覆盖最新选择。响应格式错误保留缓存并显示重试，不得伪装为“暂无会话”。
+- **工作区切换先呈现后初始化**：UI/状态池恢复同步完成；首次 workspace 的 `/agent/init` 用按 workspace 共用的 Promise 去重，权限模式和自动压缩初始化后台完成；Rust `switch_workspace` 用单一 Promise 队列串行化。会话/工具/模型刷新显式绑定 workspace，回调只可更新仍活跃的 workspace。
+- **工作区 SSE 生命周期**（Rust `switch_workspace`）：始终保留当前和上一个激活 workspace 的转发流；其余 workspace 只在服务端会话列表明确全部 `is_busy=false`、等待收尾窗口后再次确认空闲时，后台暂停 SSE。网络错误、无效响应、缺少 `is_busy` 或任一会话繁忙均保留连接；异步回收不阻塞工作区切换。切回工作区时复用已登记 client_id 并恢复结束/缺失的转发任务。服务端 `is_busy` 也覆盖手动摘要任务。
+- **会话树状态**：成功空数组才显示“暂无会话”；请求中显示“加载中…”，失败显示“加载失败，点击重试”。旧缓存为空不代表当前刷新已返回空列表。
 - **工具栏显隐必须随工作区切换重算**（`workspace.js` `switchToWorkspace` 末尾调 `updateSendButton()`）：后台 workspace 的 `run_complete` 只更新状态池、不走 UI 副作用（`sse.js` 按 active workspace 过滤），而「停止」按钮的显隐只由 `updateSendButton()` 维护。切换时不重算会沿用上一个工作区的按钮状态——任务早已结束「停止」仍常驻（点它 `cancelCurrentRun` 因 `activeRun` 为空直接返回，无副作用但误导），或切进正在运行的工作区却看不到停止按钮。
 - **标题栏（`.chat-header` 的 `#agent-conv-title`）也必须随工作区切换重算**：`store.setActive` 只把目标 workspace 的 `currentConv` 恢复到状态池、不碰 DOM，切回已访问过的工作目录时标题栏会残留上一个工作区的会话名，与下方消息区（`renderMessages` 已按恢复的会话重绘）自相矛盾。`switchToWorkspace` 的非首次进入分支用 `syncConvTitle()` 按恢复后的 `currentConvId` 重写标题（会话列表里同 id 的项优先，服务器标题更新后以列表为准），并在 `loadConversations()` 之后再同步一次。**不能无条件写占位文案**：`currentConvId` 为空时 `loadConversations` 会自动选中/新建会话并自行写标题，抢先写「选择或创建一个会话」会把「新会话」冲掉——所以 `syncConvTitle` 在 `currentConvId` 为空时直接返回、不动 DOM。
 - **底部状态栏统计**：工具调用 / 交互轮次仍按已加载的完整消息集合统计，口径不变；Store 现在在全量消息替换/恢复时重算，在新增、更新、删除单条消息时调整计数，`renderMessages` 只读取缓存计数并更新 DOM，避免流式期间每帧扫描整段历史。

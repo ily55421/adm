@@ -11,10 +11,59 @@ import { resetPermissionState } from "./permission.js";
 import { log } from "./log.js";
 import { updateDecisionModeUI, clearDecisionMode, clearDecisionModes } from "./decision_mode.js";
 
-// 自动创建会话的连续失败计数：workspace 状态异常时（activeWsId 为 null、workspace 未注册），
-// store 各 setter 静默失败、currentConvId 恒为 null，loadConversations ↔ newConversation
-// 会递归无限创建会话；连续失败超过上限即熔断报错，避免刷爆服务端会话表
-var autoCreateStrikes = 0;
+// 会话列表的并发请求按 workspace 隔离；较旧请求不能覆盖后续刷新。
+var conversationLoadTokens = new Map();
+var conversationLoading = new Set();
+var conversationLoadErrors = new Set();
+var LAST_SESSION_STORAGE_KEY = "admx_last_session_by_workdir_v1";
+var currentSessionSyncQueue = Promise.resolve();
+var conversationLoadPromises = new Map();
+
+function normalizedWorkdir(path) {
+  var value = String(path || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[a-z]:\//i.test(value) || value.indexOf("//") === 0 ? value.toLowerCase() : value;
+}
+
+function workdirForWorkspace(wsId) {
+	if (S.workspaceInfo && S.workspaceInfo.id === wsId && S.workspaceInfo.path) return S.workspaceInfo.path;
+	if (S.activeWsId === wsId && S.workspaceInfo && S.workspaceInfo.path === "默认") return "__default__";
+	var paths = Object.keys(S.wsIdByPath || {});
+	for (var i = 0; i < paths.length; i++) if (S.wsIdByPath[paths[i]] === wsId) return paths[i];
+	return "ws:" + wsId;
+}
+function readLastSessions() {
+	try { return JSON.parse(localStorage.getItem(LAST_SESSION_STORAGE_KEY) || "{}"); }
+	catch (_) { return {}; }
+}
+function rememberLastSession(wsId, sessionId) {
+	var path = workdirForWorkspace(wsId);
+	if (!path) return;
+	var values = readLastSessions();
+	if (sessionId) values[normalizedWorkdir(path)] = sessionId;
+	else delete values[normalizedWorkdir(path)];
+	try { localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(values)); } catch (_) {}
+}
+function lastSessionForWorkspace(wsId) {
+	var path = workdirForWorkspace(wsId);
+	return path ? (readLastSessions()[normalizedWorkdir(path)] || null) : null;
+}
+function sessionRecency(session) {
+	var value = session && (session.updated_at || session.created_at);
+	var numeric = typeof value === "number" ? value : (typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN);
+	if (Number.isFinite(numeric)) return numeric < 1e12 ? numeric * 1000 : numeric;
+	var parsed = typeof value === "string" ? Date.parse(value) : NaN;
+	return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function invalidateConversationSelection() { selectConversationSeq++; }
+export function cancelConversationLoad(wsId) {
+  conversationLoadTokens.set(wsId, (conversationLoadTokens.get(wsId) || 0) + 1);
+  conversationLoading.delete(wsId);
+  conversationLoadErrors.delete(wsId);
+  renderConversationList();
+}
+export function isConversationListLoading(wsId) { return conversationLoading.has(wsId); }
+export function hasConversationListError(wsId) { return conversationLoadErrors.has(wsId); }
 
 // 一键清除是否进行中：期间禁用「清除全部」按钮，防重复点击后对已删会话再次 DELETE
 var clearAllInFlight = false;
@@ -27,82 +76,112 @@ export function isClearAllInFlight() {
   return clearAllInFlight;
 }
 
-// 同步当前会话 ID 给微信 Bridge（跟随模式下微信消息以此为目标会话）；fire-and-forget
+// 同步当前会话 ID 给微信 Bridge；排队串行化，避免快速切换的迟到 IPC 覆盖新会话。
+var wxFollowSyncQueue = Promise.resolve();
 export function syncWxFollowSession() {
-  try {
-    invoke("set_ilink_current_session", { sessionId: S.currentConvId || "" }).catch(function() {});
-  } catch (_) {}
+	var sessionId = S.currentConvId || "";
+	wxFollowSyncQueue = wxFollowSyncQueue.catch(function() {}).then(function() {
+		return invoke("set_ilink_current_session", { sessionId: sessionId }).catch(function() {});
+	});
 }
 
 // ===== 会话管理 =====
-export async function loadConversations(restoreCurrent) {
-  console.log("[agent] 加载会话列表, workspace:", S.serverInfo ? S.serverInfo.workspace_id : "无");
-  if (!S.serverInfo || !S.serverInfo.workspace_id) {
-    console.error("[agent] 加载会话列表中止: serverInfo/workspace_id 缺失");
-    return;
-  }
+export function loadConversations(restoreCurrent, workspaceIdOverride, workspaceReady) {
+	var workspaceId = workspaceIdOverride || (S.serverInfo && S.serverInfo.workspace_id);
+	if (!workspaceId || !store.workspaces.has(workspaceId)) return Promise.resolve();
+	var promise = loadConversationsForWorkspace(restoreCurrent, workspaceId, workspaceReady);
+	conversationLoadPromises.set(workspaceId, promise);
+	function clearPromise() {
+		if (conversationLoadPromises.get(workspaceId) === promise) conversationLoadPromises.delete(workspaceId);
+	}
+	promise.then(clearPromise, clearPromise);
+	return promise;
+}
 
-  // GET /v1/workspaces/{id}/sessions → 返回 Session[] (直接数组)
-  // 瞬时失败（如重新挂载时服务端正忙）重试 2 次；失败时保留旧列表不清空，并明确报错
-  var resp = null, lastErr = null;
-  for (var attempt = 1; attempt <= 3; attempt++) {
-    try {
-      resp = await api("GET", "/v1/workspaces/" + S.serverInfo.workspace_id + "/sessions");
-      lastErr = null;
-      break;
-    } catch (e) {
-      lastErr = e;
-      console.error("[agent] 加载会话列表失败(第" + attempt + "次):", e);
-      if (attempt < 3) await new Promise(function(r) { setTimeout(r, 500); });
-    }
-  }
-  if (lastErr !== null) {
-    reportError(lastErr, { prefix: _t("加载会话列表失败: ") });
-    renderConversationList();
-    return;
-  }
+async function loadConversationsForWorkspace(restoreCurrent, workspaceId, workspaceReady) {
+	var requestToken = (conversationLoadTokens.get(workspaceId) || 0) + 1;
+	conversationLoadTokens.set(workspaceId, requestToken);
+	conversationLoading.add(workspaceId);
+	conversationLoadErrors.delete(workspaceId);
+	renderConversationList();
 
-  var list = Array.isArray(resp) ? resp : (resp && Array.isArray(resp.sessions) ? resp.sessions : null);
-  if (list === null) {
-    console.error("[agent] 会话列表响应格式异常:", JSON.stringify(resp).substring(0, 200));
-    list = [];
-  }
-  store.setConversations(S.serverInfo.workspace_id, list);
-  renderConversationList();
-  console.log("[agent] 会话列表加载完成，共", S.conversations.length, "个, currentConvId:", S.currentConvId, "restore:", !!restoreCurrent);
+	var resp = null;
+	var lastErr = null;
+	for (var attempt = 1; attempt <= 3; attempt++) {
+		try {
+			resp = await api("GET", "/v1/workspaces/" + workspaceId + "/sessions");
+			lastErr = null;
+			break;
+		} catch (e) {
+			lastErr = e;
+			console.error("[agent] 加载会话列表失败(第" + attempt + "次):", e);
+			if (attempt < 3) await new Promise(function(resolve) { setTimeout(resolve, 500); });
+		}
+	}
+	if (conversationLoadTokens.get(workspaceId) !== requestToken) return;
+	if (lastErr !== null) {
+		conversationLoadErrors.add(workspaceId);
+		conversationLoading.delete(workspaceId);
+		renderConversationList();
+		if (S.activeWsId === workspaceId) reportError(lastErr, { prefix: _t("加载会话列表失败: ") });
+		return;
+	}
 
-  // restoreCurrent：重新挂载后 currentConvId 是上次残留的模块级状态，DOM 已被重置，
-  // 必须重新 selectConversation 才能渲染聊天区；若该会话已被删除则清空回退到默认逻辑
-  if (restoreCurrent && S.currentConvId) {
-    var stillExists = S.conversations.some(function(c) { return c.id === S.currentConvId; });
-    if (stillExists) {
-      await selectConversation(S.currentConvId);
-      return;
-    }
-    console.warn("[agent] 残留的 currentConvId 已不存在，回退默认选择:", S.currentConvId);
-    store.setCurrentConvId(S.serverInfo.workspace_id, null);
-  }
+	var list = Array.isArray(resp) ? resp : (resp && Array.isArray(resp.sessions) ? resp.sessions : null);
+	if (!Array.isArray(list)) {
+		console.error("[agent] 会话列表响应格式异常:", JSON.stringify(resp).substring(0, 200));
+		conversationLoadErrors.add(workspaceId);
+		conversationLoading.delete(workspaceId);
+		renderConversationList();
+		if (S.activeWsId === workspaceId) reportError(new Error("invalid sessions response"), { prefix: _t("加载会话列表失败: ") });
+		return;
+	}
+	store.setConversations(workspaceId, list);
+	if (workspaceReady) {
+		var workspaceSwitched = await workspaceReady;
+		if (conversationLoadTokens.get(workspaceId) !== requestToken) return;
+		if (!workspaceSwitched) {
+			conversationLoading.delete(workspaceId);
+			renderConversationList();
+			return;
+		}
+	}
+	conversationLoading.delete(workspaceId);
+	conversationLoadErrors.delete(workspaceId);
+	renderConversationList();
+	if (S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId) return;
 
-  // 自动选中或创建会话：确保 currentConvId 始终有效，否则发送按钮无反应
-  if (!S.currentConvId) {
-    if (S.conversations.length > 0) {
-      // 选中第一个会话
-      await selectConversation(S.conversations[0].id);
-      if (S.currentConvId) autoCreateStrikes = 0;
-    } else {
-      // 没有会话则自动创建一个；创建后 currentConvId 仍为 null（store 写入静默失败）
-      // 说明 workspace 状态异常，连续 3 次即熔断，防止无限创建会话
-      autoCreateStrikes++;
-      if (autoCreateStrikes > 3) {
-        autoCreateStrikes = 0;
-        console.error("[agent] 自动创建会话连续失败，中止循环: workspace 状态异常");
-        showError(_t("无法创建会话：工作区状态异常，请尝试切换工作区或重启应用"));
-        return;
-      }
-      await newConversation();
-      if (S.currentConvId) autoCreateStrikes = 0;
-    }
-  }
+	var currentId = S.currentConvId;
+	var currentExists = currentId && list.some(function(conv) { return conv.id === currentId; });
+	var preferredId = currentExists ? currentId : null;
+	if (!preferredId) {
+		var rememberedId = lastSessionForWorkspace(workspaceId);
+		if (rememberedId && list.some(function(conv) { return conv.id === rememberedId; })) preferredId = rememberedId;
+	}
+	if (!preferredId && list.length > 0) {
+		var mostRecent = list[0];
+		for (var i = 1; i < list.length; i++) {
+			if (sessionRecency(list[i]) > sessionRecency(mostRecent)) mostRecent = list[i];
+		}
+		preferredId = mostRecent.id;
+	}
+
+	if (preferredId) {
+		if (preferredId !== currentId || restoreCurrent) await selectConversation(preferredId);
+		return;
+	}
+
+	if (currentId) {
+		store.setCurrentConvId(workspaceId, null);
+		store.setCurrentConv(workspaceId, null);
+		store.setMessages(workspaceId, []);
+		rememberLastSession(workspaceId, null);
+		syncWxFollowSession();
+		document.getElementById("agent-conv-title").textContent = _t("选择或创建一个会话");
+		renderMessages();
+		renderTodos([]);
+		updateSendButton();
+	}
 }
 
 export function renderConversationList() {
@@ -507,7 +586,8 @@ export async function selectConversation(convId) {
   log.debug("SESSION", "selectConversation convId=" + (convId || "").slice(0, 8));
   if (!workspaceId) return;
   if (convId !== S.currentConvId) { resetPermissionState(); exitManualScrollMode(); clearErrorNotices(); }
-  store.setCurrentConvId(workspaceId, convId);
+	store.setCurrentConvId(workspaceId, convId);
+	rememberLastSession(workspaceId, convId);
   updateDecisionModeUI();
   syncWxFollowSession();
   renderConversationList();
@@ -538,19 +618,22 @@ export async function selectConversation(convId) {
       ? _t("同工作区已有会话在运行（") + otherNames.join(_t("、")) + _t("）：当前会话可正常发送并与之并行执行")
       : _t("会话「") + otherNames[0] + _t("」正在运行，且已关闭「同目录多会话并行」：当前会话需等其结束后才能发送"));
   }
-
-  try {
-    // 设置当前会话
-    api("POST", "/v1/workspaces/" + workspaceId + "/current-session?client_id=" + S.clientId, {
-      session_id: convId
-    }).catch(function() {});
-    var results = await Promise.all([
-      api("GET", "/v1/workspaces/" + workspaceId + "/sessions/" + convId),
-      api("GET", "/v1/workspaces/" + workspaceId + "/sessions/" + convId + "/messages")
-    ]);
-    if (requestSeq !== selectConversationSeq || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId || S.currentConvId !== convId) return;
-    var conv = results[0];
-    var msgs = results[1];
+	try {
+	currentSessionSyncQueue = currentSessionSyncQueue.catch(function() {}).then(function() {
+		if (requestSeq !== selectConversationSeq || S.activeWsId !== workspaceId || S.currentConvId !== convId) return;
+		return api("POST", "/v1/workspaces/" + workspaceId + "/current-session?client_id=" + S.clientId, {
+			session_id: convId
+		}).catch(function() {});
+	});
+	await currentSessionSyncQueue;
+	if (requestSeq !== selectConversationSeq || S.activeWsId !== workspaceId || S.currentConvId !== convId) return;
+	var results = await Promise.all([
+		api("GET", "/v1/workspaces/" + workspaceId + "/sessions/" + convId),
+		api("GET", "/v1/workspaces/" + workspaceId + "/sessions/" + convId + "/messages")
+	]);
+	if (requestSeq !== selectConversationSeq || S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId || S.currentConvId !== convId) return;
+	var conv = results[0];
+	var msgs = results[1];
     store.setCurrentConv(workspaceId, conv);
     document.getElementById("agent-conv-title").textContent = S.currentConv.title || _t("会话");
     if (!Array.isArray(msgs)) msgs = msgs.messages || [];
@@ -571,69 +654,75 @@ export async function selectConversation(convId) {
     // 通知手动压缩按钮刷新可用性（消息数 / 当前会话已变化）
     document.dispatchEvent(new CustomEvent("agent-conversation-changed"));
     document.dispatchEvent(new CustomEvent("agent-messages-changed"));
-  } catch (e) {
-    if (requestSeq !== selectConversationSeq) return;
-    console.error("[agent] 加载会话失败:", convId, e);
-    reportError(e, { prefix: _t("加载会话失败: ") });
-    // 会话在服务端已不存在（数据库被清理 / 跨 workspace 残留 ID）时，
-    // 立即清理无效 currentConvId 并从本地列表移除，否则后续发送消息
-    // 全部报 "failed to get session: sql: no rows in result set"
-    var errText = getErrorMessage(e);
-    var isGone = errText.indexOf("no rows") !== -1 || errText.indexOf("404") !== -1
-      || (e && (e.status === 404 || e.code === 404));
-    if (isGone) {
-      if (S.currentConvId === convId) {
-        store.setCurrentConvId(S.serverInfo.workspace_id, null);
-        updateDecisionModeUI();
-        store.setCurrentConv(S.serverInfo.workspace_id, null);
-        store.setMessages(S.serverInfo.workspace_id, []);
-        syncWxFollowSession();
-      }
-      var filtered = S.conversations.filter(function(c) { return c.id !== convId; });
-      store.setConversations(S.serverInfo.workspace_id, filtered);
-      renderConversationList();
-      if (filtered.length > 0) {
-        await selectConversation(filtered[0].id);
-      } else {
-        document.getElementById("agent-conv-title").textContent = _t("选择或创建一个会话");
-        renderMessages();
-        renderTodos([]);
-        updateSendButton();
-      }
-    }
-  }
+	} catch (e) {
+		if (requestSeq !== selectConversationSeq || S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId || S.currentConvId !== convId) return
+		console.error("[agent] 加载会话失败:", convId, e)
+		var errText = getErrorMessage(e)
+		var isGone = errText.indexOf("no rows") !== -1 || errText.indexOf("404") !== -1
+			|| (e && (e.status === 404 || e.code === 404))
+		if (!isGone) {
+			reportError(e, { prefix: _t("加载会话失败: ") })
+			return
+		}
+		var filtered = S.conversations.filter(function(c) { return c.id !== convId })
+		store.setConversations(workspaceId, filtered)
+		if (S.currentConvId === convId) {
+			rememberLastSession(workspaceId, null)
+			store.setCurrentConvId(workspaceId, null)
+			updateDecisionModeUI()
+			store.setCurrentConv(workspaceId, null)
+			store.setMessages(workspaceId, [])
+			syncWxFollowSession()
+		}
+		renderConversationList()
+		if (!S.currentConvId && filtered.length > 0) {
+			await selectConversation(filtered[0].id)
+		} else if (!S.currentConvId) {
+			document.getElementById("agent-conv-title").textContent = _t("选择或创建一个会话")
+			renderMessages()
+			renderTodos([])
+			updateSendButton()
+		}
+	}
 }
 
 export async function newConversation() {
-  console.log("[agent] 创建新会话");
-  if (!S.serverInfo) return;
-  try {
-    // POST /v1/workspaces/{id}/sessions → 返回 Session 对象
-    const resp = await api("POST", "/v1/workspaces/" + S.serverInfo.workspace_id + "/sessions", {
-      title: _t("新会话 ") + new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-    });
-    // 检查响应是否有效（避免无限递归）
-    if (!resp || !resp.id) {
-      showError(_t("创建会话失败: 服务端返回无效响应"));
-      return;
-    }
-    resetPermissionState();
-    exitManualScrollMode();
-    clearErrorNotices();
-    store.setCurrentConvId(S.serverInfo.workspace_id, resp.id);
-    updateDecisionModeUI();
-    syncWxFollowSession();
-    store.setMessages(S.serverInfo.workspace_id, []);
-    store.setCurrentConv(S.serverInfo.workspace_id, resp);
-    store.setContextUsage(S.serverInfo.workspace_id, 0, S.contextUsage.max, false);
-    await loadConversations();
-    renderMessages();
-    renderTodos([]);
-    document.getElementById("agent-conv-title").textContent = resp.title || _t("新会话");
-    updateContextUsage();
-  } catch (e) {
-    reportError(e, { prefix: _t("创建会话失败: ") });
-  }
+	var workspaceId = S.serverInfo && S.serverInfo.workspace_id;
+	if (!workspaceId) return;
+	console.log("[agent] 创建新会话, workspace:", workspaceId);
+	try {
+		var resp = await api("POST", "/v1/workspaces/" + workspaceId + "/sessions", {
+			title: _t("新会话 ") + new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+		});
+		if (!resp || !resp.id) {
+			if (S.activeWsId === workspaceId) showError(_t("创建会话失败: 服务端返回无效响应"));
+			return;
+		}
+		store.setCurrentConvId(workspaceId, resp.id);
+		store.setMessages(workspaceId, []);
+		store.setCurrentConv(workspaceId, resp);
+		var state = store.workspaces.get(workspaceId);
+		store.setContextUsage(workspaceId, 0, state ? state.contextUsage.max : 0, false);
+		rememberLastSession(workspaceId, resp.id);
+		if (S.activeWsId !== workspaceId || !S.serverInfo || S.serverInfo.workspace_id !== workspaceId) {
+			loadConversations(false, workspaceId);
+			return;
+		}
+		resetPermissionState();
+		exitManualScrollMode();
+		clearErrorNotices();
+		updateDecisionModeUI();
+		syncWxFollowSession();
+		renderConversationList();
+		await loadConversations(false, workspaceId);
+		if (S.activeWsId !== workspaceId || S.currentConvId !== resp.id) return;
+		renderMessages();
+		renderTodos([]);
+		document.getElementById("agent-conv-title").textContent = resp.title || _t("新会话");
+		updateContextUsage();
+	} catch (e) {
+		if (S.activeWsId === workspaceId) reportError(e, { prefix: _t("创建会话失败: ") });
+	}
 }
 
 // 刷新当前会话的消息列表（合并保留本地待落库的临时气泡，见 selectConversation 说明）

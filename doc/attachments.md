@@ -15,6 +15,12 @@
 - **macOS 新增后端逻辑时注意**：NSPasteboard 的 extern 静态（`NSFilenamesPboardType`/`NSPasteboardTypeFileURL`）访问需 `unsafe` 块；`NSFilenamesPboardType` 已废弃（`#[allow(deprecated)]`）但仍是多文件权威来源；`DowncastTarget` 不支持泛型 `NSArray<NSString>`，需 downcast 成 `NSArray` 再逐元素 `downcast_ref::<NSString>`。
 - **验证方法**：`osascript -e 'tell application "Finder" to set the clipboard to (POSIX file "/tmp/x")'` 模拟复制文件，`pbpaste` 应输出空（证明无文本类型），Swift 小程序列 `NSPasteboard` 类型确认；Rust 侧可直接给 `read_clipboard_files` 写临时 `#[cfg(test)]` 单测验证（验证后删除，勿污染 CI）。
 
+## JSONL / NDJSON 附件
+- 路径粘贴按规范化后的不区分大小写路径去重；已挂起附件和本次剪贴板重复路径不会再次插入或读盘。
+- 选择、拖放与剪贴板路径粘贴均识别 `.jsonl` / `.ndjson`，统一按 `application/x-ndjson` 文本附件处理；服务端将内容落盘到工作区附件目录，提示 Agent 使用 `view` 按行分段读取，不把整份日志内联进上下文。
+- 粘贴路径先由 Tauri 判定是否目录，再检查扩展名；因此名为 `logs.jsonl` 的目录会作为路径文本插入输入框，而不是尝试读取为附件。
+- 服务端接受 `application/x-ndjson`、`application/ndjson`、`application/jsonl` 与 `application/json` MIME；文件仍受统一 20MB 限制。
+
 ## PDF 附件（桌面端：分批转图片，`src/views/agent/pdf.js` + `pdf_batch.js` + `src/vendor/pdfjs`）
 
 - **方案**：不用系统内置 PDF 查看器（WebView2/WKWebView 的 PDF 组件不可脚本化、拿不到像素），改为内置 pdf.js 按批渲染 JPEG，复用现有图片附件管线（`send.js` base64 内联 → 主模型支持图片则当轮内联，否则服务端调 vision 识别）。服务端零改动；**无页数硬上限**。

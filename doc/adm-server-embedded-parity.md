@@ -5,7 +5,8 @@
 >
 > 状态：Stage 0（基座 + 差距清单）、1（纯 HTTP 契约）、2（LSP）、3（MCP）、4（压缩/摘要 + 锚点/事实块/recall）、
 > 5（undo 文件快照 + hooks）、6（工具全集 + 前缀预算）、7（vision 图片描述链路）已交付且验证；
-> 61 步差分场景已归零（4 处键序、2 处白名单），视觉链路由单测与端到端轮次守门。
+> 8（Swagger 文档 / UI、analytics 取证、404 / 405 形态对齐）、9（托管 Node 运行时自动下载）、10（非图片附件清单 + LLM 生成标题）已交付；源码已迁入本仓库 `server/`；
+> 72 步差分场景已归零（4 处键序、2 处白名单），视觉链路由单测与端到端轮次守门。
 
 ## 1. 前提事实（2026-11-26 核对）
 
@@ -19,11 +20,16 @@
 
 ## 2. 差分基座
 
-- [`desktop/internal/server/parity_test.go`](../desktop/internal/server/parity_test.go) — `TestParityCapture`：
+> **落点变更（2026-11-26）**：原生 GUI 目录 `desktop/` 退场，服务端 Go 源码已迁入本仓库 [`server/`](../server/)
+> （独立模块 `github.com/ily55421/adm/server`，去掉 GUI 框架依赖）。迁入时 `*.go`/`*.json` 内容树哈希与迁移前一致（`638a8210…`）；
+> 迁入后实跑 `steps=61 differences=0 order-only=4 whitelisted=2`，基线 `go build`/`go vet`/`go test ./... -count=1` 全绿。
+> 本文余下正文中的 `desktop/internal/server/*.go` 路径均指现在的 `server/*.go`。
+
+- [`server/parity_test.go`](../server/parity_test.go) — `TestParityCapture`：
   同一套固定场景既能打外部原版（`PARITY_BASEURL`），也能打进程内嵌（未设置时自起 `NewServer()` + loopback 端口）。
   响应归一化 UUID、unix 时间戳、`pid`、工作区路径，落盘 `capture-<label>.json`。
 - [`scripts/parity/capture-parity.ps1`](../scripts/parity/capture-parity.ps1) — 编排：
-  用私有 `LOCALAPPDATA`/`HOME`/`ADMAGENT_GLOBAL_DATA` + 独立 TCP 端口拉起原版，抓完即停，
+  用私有 `LOCALAPPDATA`/`HOME`/`ADMAGENT_GLOBAL_DATA` + `ADMAGENT_DISABLE_METRICS=1`（不外发遥测）+ 独立 TCP 端口拉起原版，抓完即停，
   然后跑内嵌侧，最后逐项比对 `status`/`body`；有差异退出码 1。
 
 ```powershell
@@ -33,7 +39,7 @@ pwsh -File scripts/parity/capture-parity.ps1 -SkipOriginal   # 只重抓内嵌
 
 原版启动必须用 `--host tcp://127.0.0.1:<port>`（裸 `host:port` 会被判非法），且创建 workspace 必须带 `client_id`。
 
-## 3. 差分结果（60 步场景）
+## 3. 差分结果（72 步场景）
 
 首轮（Stage 0 基线）**23 处**；Stage 1 后 **4 处（全为 LSP）**；Stage 2 后 **0 处**；
 Stage 3 并入 MCP（11 步）、Stage 4 并入压缩（4 步）后仍为 **0 处**（计数不含 order-only 与白名单）。
@@ -48,6 +54,7 @@ Stage 3 并入 MCP（11 步）、Stage 4 并入压缩（4 步）后仍为 **0 �
 | Stage 5 后 | 61 | **0** | 4 | 2 |
 | Stage 6 后 | 61 | **0** | 4 | 2 |
 | Stage 7 后 | 61 | **0** | 4 | 2 |
+| Stage 8 后 | 72 | **0** | 4 | 2 |
 
 Stage 2 把 LSP 子系统补齐后，`lsp/catalog`（九个服务器 + 运行时探测）、`lsp/doctor`、`lsp/jobs`、`lsp/install|fix|uninstall` 的
 计划与错误路径、`lsps`（含 `state`/`reason`/`fix`/`guide`）、`lsps/{lsp}/restart` 之后的失败状态（错误文案逐字相同）、
@@ -100,9 +107,9 @@ order-only（语义一致，仅键序/空白）：`config`、`messages`、`provi
 | 6 | vision | `internal/vision.Describe`、`agent.describeImages` | **Stage 7 已补齐**（见 §5.6） |
 | 7 | 工具全集 | `internal/agent/tools` 各组 Params（符号/引用/LSP 类工具） | **Stage 6 已补齐**（26 个工具，描述/参数逐字对齐；见 §5.5） |
 | 8 | providers/config 形态 | 原版 `config.model`/`config.providers` 带模型能力字段 | **Stage 1 已对齐**（默认配置 + 对象映射 providers） |
-| 9 | prompts 队列 / 标题生成 | queued 为计数，标题由 LLM 摘要生成 | **队列结构已对齐**；标题仍为非 LLM 生成 |
-| 10 | 路由补齐 | `/v1/models`、`/v1/models/status`、`/v1/analytics/events`、`skills/reload` | `/v1/lsp/*` 已补；原版 `/v1/models*` 也返回 404（未注册）；analytics 默认不启用 |
-| 11 | Swagger | `/v1/docs/doc.json`（137 KB、55 路径/63 方法、68 definitions） | 404 |
+| 9 | prompts 队列 / 标题生成 | queued 为计数，标题由 LLM 摘要生成 | **队列已对齐；Stage 10 起标题由独立模型请求生成**（见 §5.9） |
+| 10 | 路由补齐 | `/v1/models`、`/v1/models/status`、`/v1/analytics/events`、`skills/reload` | `/v1/lsp/*` 已补；原版 `/v1/models*` 与 `/v1/analytics/events` 均未注册（404 page not found，Stage 8 实测），内嵌一致；analytics 见 §5.7 |
+| 11 | Swagger | `/v1/docs/doc.json`（137 KB、55 路径/63 方法、68 definitions）+ Swagger UI | **Stage 8 已补齐**（抓取内嵌，见 §5.7） |
 
 路由全集取自二进制 `/v1/` 字面量（82 条唯一串，含 swagger 未声明的 0.4.8 新路由）。
 
@@ -117,6 +124,9 @@ order-only（语义一致，仅键序/空白）：`config`、`messages`、`provi
 | Stage 5（**已完成**） | undo 文件快照（轮次 git 快照 `refs/admAgent/undo/<sid>/<anchor>`、`undo_checkpoints` 保留窗口、undo 恢复工作树并清理 read_files/history）+ hooks（`PreToolUse` matcher/command/timeout、退出码 0/2/49、envelope 聚合、Claude Code 兼容） | 文件级回滚与 hook 触发（单测 + fake LLM 端到端轮次；差分 61 步） |
 | Stage 6（**已完成**） | 工具全集 + 前缀预算：26 个工具的 name/description/parameters 从原版请求体逐字内嵌（`toolcatalogue.json` + `toolCatalogueEntry`），补齐 LSP 类 6 个工具、`agent` 子代理、`agentic_fetch`、`sourcegraph`、`web_search`、`admAgent_info`、后台 shell（`job_output`/`job_kill` + bash 的 `run_in_background`/`auto_background_after`）；固定前缀预算与告警日志 | 工具目录与原版逐字一致（单测 + fake LLM 抓真实请求体）；差分 61 步仍为 0 |
 | Stage 7（**已完成**） | vision 图片描述链路：顶层 `agent_vision_model` 解析、描述请求逐字对齐（system 提示词 + `[提示: …]\n描述图片内容` + image_url）、`<system_info>` 成功/失败注入、附件落盘与进程内缓存、view 读图时的同一条桥 | 单测 + fake LLM 端到端轮次；差分 61 步仍为 0 |
+| Stage 8（**已完成**） | Swagger 文档与 UI（抓取内嵌，零新增依赖）、analytics 取证结论、`current-session` 与未注册子路由的 404 / 405 形态对齐；源码迁入本仓库 `server/` | 差分 72 步 **0**；`swagger_test.go` |
+| Stage 9（**已完成**） | 托管 Node 运行时自动下载（下载 / 校验 / 解压 / 复用），`installNodeServer` 无 npm 时回退 | `lsp_runtime_test.go`（不联网）；差分 72 步仍为 **0** |
+| Stage 10（**已完成**，2026-11-26） | 非图片附件的附件行 / 「已附加文件」提示 / `<file>` 路径块；会话标题改由独立的模型请求生成（原版同形，失败回退截断标题）；运行时契约取证工具入库 | `attachments_test.go`（含端到端逐字断言）；差分 72 步仍为 **0** |
 
 ### 5.1 LSP 子系统的实现边界
 
@@ -136,8 +146,8 @@ order-only（语义一致，仅键序/空白）：`config`、`messages`、`provi
 - `state` 枚举只能观察到 0（未启动）与 3（错误）；1/2（启动中/就绪）取值属推断。
 - 成功安装后的任务对象与确认响应形态、`diagnostics` 响应体（`{diagnostics:[...]}`）属推断（用二进制 tag `job_id`/`diagnostics`
   与 `managed.JobInfo` 符号推定，未能与原版实际响应逐字对拍）。
-- managed 运行时的自动下载（二进制含 `downloading Node`/`SHASUMS256.txt` 等符号）未实现：只在系统无 node/python/go 时才会走到，
-  当前实现退化为 `missing_runtime` 状态。
+- managed 运行时的自动下载：**Stage 9 已补齐 Node 链路**（见 §5.8）；原版没有 Python / Go 运行时的下载链路，
+  这两类服务器在系统缺运行时时仍按原样失败。
 
 ### 5.2 MCP 子系统的实现边界
 
@@ -240,8 +250,11 @@ order-only（语义一致，仅键序/空白）：`config`、`messages`、`provi
 - **工具行为是「同一契约、不同实现强度」**：LSP 类工具用标识符精确查找定位符号（原版依赖 LSP 符号索引），
   找不到时报 `symbol %q not found under %s`；`sourcegraph` 只解析 SSE 的 `content` 事件；`web_search` 用 Bing HTML+RSS，
   不复制原版的逐页解析细节；`agent` 子代理上限 12 步。
-- 未实现：`lsp_replace_symbol` / `lsp_rename`（原版注册表里有符号编辑工具类，但不在 26 个默工具内）、
-  `agentic_fetch` 的 GitHub/`gh` 优先路径、bash 的自动转后台计时、系统提示词的逐字对齐
+- 未实现：`lsp_replace_symbol` / `lsp_rename`（原版注册表里有符号编辑工具类，但不在 26 个默工具内；
+  静态证据：`tools/lsp_rename.go`、`RenameParams{symbol, new_name}`（描述取自 json tag）、`ReplaceSymbolParams`
+  及其 Permissions 类，还有一个工具描述里提到 `lsp_replace_symbol` (whole function/type by name, no text
+  matching) 与 `lsp_rename` (symbol across files)）、`agentic_fetch` 的 GitHub/`gh` 优先路径、
+  ~~bash 的自动转后台计时~~（**Stage 11 已补齐**，见 §5.10）、系统提示词的逐字对齐
   （内嵌版保留自己的身份/沟通约定段落）。
 - 工具描述里的 `{{model}}` 只出现在 bash 的提交 trailer 说明中；模型名为空时回退 `admAgent`。
 
@@ -266,14 +279,109 @@ order-only（语义一致，仅键序/空白）：`config`、`messages`、`provi
 
 已知边界：
 
-- 只对**图片**附件做桥。非图片附件（文档/二进制）的 `<system_info>` 文件清单（原版有
-  `The files below have been attached by the user, consider them in your response` 变体）未实现。
+- ~~只对**图片**附件做桥。非图片附件的 `<system_info>` 文件清单未实现~~ → **Stage 10 已补齐**（附件行 / 已附加文件提示 / `<file>` 路径块，见 §5.9；原版确有该提示，实测还有 `<file>` 路径块）。
 - 主模型**支持图片**时不做桥，图片仍以 `image_url` part 发给主模型；内嵌存储形态同样用 `image_url`，
   原版在纯文本主模型下存的是 `binary` part（落库形态差异，差分场景不覆盖图片附件）。
 - 主模型支持图片时 `view` 仍返回文本（内嵌没有把图片作为 tool 结果 part 回传的通路），属已知差距。
 - 描述缓存不跨进程：重启后重新描述。
 验收白名单（允许差异）：`version`（内嵌标识）、`config`（原版 GET /v1/config 把全局配置合并三次，
 `args` / `skills_paths` 因此重复；内嵌不复刻该放大），以及 `commit`/`build_id`/`go_version`/`pid`/`data_dir`。
+
+### 5.7 Swagger 与 analytics（Stage 8，2026-11-26）
+
+取证方式：差分场景直接打原版隔离实例（`ADMAGENT_DISABLE_METRICS=1`），原版响应落盘为规格；
+静态资源用 `scripts/parity/capture-swagger-ui.ps1` 逐字节抓取。
+
+- **Swagger 已实现**（`swagger.go`）：`/v1/docs/doc.json`（137 KB，OpenAPI 2.0，`basePath /v1`，55 路径）、
+  `/v1/docs/` 与 `/v1/docs/index.html`（同一份 Swagger UI 页面）、UI 引用的 css / js / png 与 `oauth2-redirect.html`
+  全部内嵌（`server/swagger/`、`server/swagger-ui/`），不引入 swaggo。响应类型头按原版实测写死：
+  `.js` 是 `application/javascript`（不能用 `mime.TypeByExtension`，Windows 上读注册表不稳定）。
+  未知路径走标准 `404 page not found`。差分 4 步（`docs_json` / `docs_index` / `docs_index_html` / `docs_unknown`）
+  逐字节一致；单测 `swagger_test.go` 守页面、文档原样返回、静态资源类型头、未知路径与路径穿越。
+- **analytics 不实现**：原版在禁用遥测（`ADMAGENT_DISABLE_METRICS=1`）时对 `/v1/analytics/events` 返回
+  `404 page not found`，即该路由并不存在（与 `/v1/models*` 同类：二进制里有字面量但未注册）。ADMX 明确不启用遥测，
+  内嵌保持不注册即与原版一致；差分 4 步（空对象 / 数组 / 对象 / GET）守门。遥测启用时原版是否注册该路由、
+  契约如何，未取证（需要让隔离实例向 PostHog 上报，不在本次范围）。
+- **顺带对齐两处响应体形态**（状态码本来就一致）：`GET /v1/workspaces/{id}/current-session` 原版是纯文本
+  `Method Not Allowed`（按 `http.Error` 形态实现；差分 body 去首尾空白，尾换行未单独取证），内嵌原先是 JSON；
+  未注册的工作区子路由（如 `/v1/workspaces/{id}/lsp` 单数，原版确实未注册）原版走标准 `404 page not found`，
+  内嵌原先是 `{"message":"unknown endpoint: …"}`。内嵌其它 handler 的 405 仍是 JSON 形态，未逐一取证。
+- **差分**：72 步 `differences=0, order-only=4, whitelisted=2`；`go build` / `go vet` / `go test ./... -count=1` 全绿。
+
+### 5.8 托管 Node 运行时自动下载（Stage 9，2026-11-26）
+
+范围由静态证据收窄：原版 `internal/lsp/managed` 只有 Node 的下载链路（`ensureNodeRuntime` / `downloadNode` /
+`downloadFile` / `verifyNodeChecksum` / `extractZip` / `extractTarGz`），固定版本 `22.14.0`，源 `https://nodejs.org/dist`，
+用 `SHASUMS256.txt` 校验；没有 Python / Go 运行时的下载符号，内嵌同样不做。
+
+已实现（`lsp_runtime.go`；`lsp.go` 的 `installNodeServer` 在系统找不到 `npm` 时改走这条链路）：
+
+- 下载 `v22.14.0/SHASUMS256.txt` 与对应平台的归档（Windows `win-x64.zip`，Linux/macOS `<os>-<arch>.tar.gz`），
+  边写边算 SHA-256，不一致报 `checksum mismatch for <归档>`（原版文案）；校验和缺条目时不下载归档。
+- 解压拒绝越界条目（绝对路径、盘符、`..`、反斜杠 → `unsafe archive entry`）；tar.gz 保留 Node 用来提供
+  `bin/npm` 的相对符号链接，解析后指向归档外的链接按越界处理。
+- 安装位置 `<install_dir>/runtimes/node-v22.14.0-<平台>/`，已存在且带 `node` 可执行文件时直接复用；
+  下载串行化（`lspNodeDownloadMu`），临时目录用完即删。
+- 下载走配置里的代理（`agentProxyURL`：顶层 `agent_proxy` 或 `options.proxy`，`enabled:false` 时不走），
+  未配置时保留环境变量代理行为。**这只覆盖运行时下载这一条链路**，模型请求与工具请求不走代理的差距仍在。
+- 任务日志追加 `downloading Node 22.14.0` / `extracting Node`；步骤名仍是 `npm_install`。
+- `ADMAGENT_NODE_DIST_URL` 可把发行版源指到镜像或测试夹具（内嵌扩展，原版写死官方源）。
+
+验证：`lsp_runtime_test.go` 用本地夹具站点全程不联网——下载校验解压与缓存复用、校验失败、缺条目、HTTP 404、
+zip 与 tar.gz 的越界条目、tar.gz 普通条目解压、校验和解析、平台映射、代理解析，以及把系统 `npm` 从 PATH 藏掉后
+`installNodeServer` 改用托管运行时里 `npm` 的端到端用例；全量 `go build` / `go vet` / `go test ./... -count=1` 通过
+（62 通过、1 跳过），差分 72 步 `differences=0`。
+
+未验证 / 属推断（如实记录）：
+
+- **原版真实下载流程未对拍**（需要让隔离实例联网下载约 30 MB）：安装目录布局、任务日志文案之外的行为、
+  `SetRuntimePreference`（原版有运行时偏好设置）与 `switching active version` 的语义均未还原。
+- tar.gz 的符号链接分支只在 Linux/macOS 上执行，本机（Windows）该用例按设计跳过，未被实际运行。
+- 无 Node 时 `lsp/doctor` 与 `lsp/catalog` 的原版响应形态未取证，内嵌保持原来的「系统运行时缺失」表现。
+
+### 5.9 非图片附件清单与模型生成标题（Stage 10，2026-11-26）
+
+> 后续运行时修正：本节记录的标题请求格式仍有效；当前源码 server 将标题调用作为独立限时后台任务，不等待标题完成再发主请求，并用兜底标题作条件更新以保留用户手动重命名。详见 [源码 Agent server 文档](source-agent-server.md)。
+
+取证方式：新增入库的运行时契约抓包工具——`scripts/parity/capture-runtime-contract.ps1` +
+`scripts/parity/fake-llm-server.js`（隔离原版实例 + 假 LLM：主模型纯文本、视觉模型同指假 LLM；
+两个会话：文本附件 + 二进制附件、图片附件 + 文本附件）。原版发给模型的每个请求落盘为 JSONL，
+单次运行共 12 条请求；顺带取到了 Rail 3 查询改写请求与「未调用工具 nudge」的原文（见下方未还原项）。
+
+**附件说明已实现**（`attachments.go`；`agent.go` 轮次里对带附件的用户消息统一构建）：
+
+- 附件行（`<system_info>` 块）：文本类 `- 附件 '<name>'（<mime>，路径: <正斜杠绝对路径>）: 用 view 工具分段读取
+  （可用 offset/limit 控制行范围），不要一次读完整个文件。`；不支持的格式 `⚠ 附件 '<name>'（<mime>）暂不支持：
+  view 只能读文本与图片（PNG/JPEG/GIF/WebP/BMP），该格式无法读取。请直接告知用户此附件无法分析，不要尝试用工具读取。`；
+  图片行沿用 Stage 7 的视觉桥（主模型不支持图片时才生成）。非图片行在前、图片行在后（实测顺序，与发送顺序无关）。
+- 有文本类附件时追加两个块：`<system_info>The files below have been attached by the user, consider them in your
+  response</system_info>`（单行）与每个文本附件一个 `<file path='<原样绝对路径>'>` 块——**内容留空**（实测 4 个换行），
+  原版同样不把文件正文填进去，模型用 view 自己读。
+- 文本附件在这一步落盘（`saveAttachment`，一次构建只落一次盘）；图片描述有进程内缓存，同轮复用。
+- 标题请求只用附件行块（不带后两个块）。
+
+**标题生成已实现**（`title.go`）：首轮先写提示词首行的截断标题（保持旧行为，列表不空），再发一次独立的模型请求，
+成功后覆盖并广播 session 事件；失败（请求出错 / 空回复）保留截断标题。请求与原版同形：
+
+- system 逐字（含 `<rules>` 段与尾部空行 / 空格 / 尾随空串，`max_tokens=40`，流式，无 tools / temperature）；
+- user = `Generate a concise title for the following content:`\n\n` + 提示词 +（有附件时）附件行块 + 尾部固定空白；
+- 标题取回复去首尾空白后的第一行。
+
+验证：`attachments_test.go`（附件行 / 提示 / `<file>` 块逐字比对、文本行在图片行前、只有二进制与无附件的边界、
+标题请求原文与整理规则、端到端轮次里标题请求与主请求的用户消息逐字断言 + 标题取模型回复 + 落库消息不含 `<system_info>`、
+模型 500 时回退截断标题）。全量 `go build` / `go vet` / `go test ./... -count=1` 通过（68 通过、1 跳过），
+差分 72 步 `differences=0`。为此同步更新了三处旧断言（`server_test.go` 的 fakeLLM 增加标题请求分支、
+自动标题断言改为模型回复、hooks 端到端恢复）——原因：标题请求成为每轮第一条请求，旧假模型按序号返回响应会被消耗。
+
+已取证但未还原（属后续阶段候选，原文在 §5.9 取证产物里）：
+
+- **Rail 3 查询改写请求**：无 tools、`temperature=0.2`、`max_tokens=256`，user 为固定指令 + 用户请求 + 附件块 + 文件块；
+  原版在主请求前先发这条，用回复做归档检索的查询扩展。
+- **未调用工具 nudge**：模型只回文本不调用工具时，原版追加 user 提示（原文见取证 JSONL）让它继续调工具。
+- 图片附件发给视觉模型前被原版**重编码**（字节与上传不同）；内嵌直接透传原始 base64。
+- 原版主请求的 system 提示词 12926 字符（内嵌 541，已知差距）；主请求 messages 里有一条 todo reminder 的
+  `<system_reminder>` user 消息（内嵌未对齐）。
+- 形态推断（未单独取证）：纯图片 / 纯二进制附件时后两个块是否出现；主模型支持图片时的附件说明形态。
 
 ## 6. 明确排除
 

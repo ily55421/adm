@@ -2,6 +2,7 @@
 
 use crate::app_state::{AppState, AgentServerSession};
 use crate::common::agent_http::{self, AgentTransport, build_client, health_check};
+use crate::common::diagnostics;
 use crate::common::config;
 use crate::common::types::{Settings, WorkDirEntry};
 use crate::common::utils::platform;
@@ -74,13 +75,12 @@ fn adm_agent_target_dir(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
     }
 }
 
-/// admAgent 文件名
 fn adm_agent_file_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "admAgent.exe"
-    } else {
-        "admAgent"
-    }
+	if cfg!(target_os = "windows") {
+		"admxAgent.exe"
+	} else {
+		"admxAgent"
+	}
 }
 
 /// macOS：清理旧版「运行时下载」模式遗留在 app_data_dir 的 admAgent 二进制（约 50MB+）。
@@ -100,6 +100,15 @@ pub fn cleanup_legacy_adm_agent(app: &tauri::AppHandle) {
 
 fn adm_agent_path(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
     Ok(adm_agent_target_dir(app)?.join(adm_agent_file_name()))
+}
+
+
+
+fn transport_pipe_path(transport: &AgentTransport) -> String {
+	match transport {
+		AgentTransport::NamedPipe(path) => path.clone(),
+		AgentTransport::Unix(path) => path.to_string_lossy().into_owned(),
+	}
 }
 
 // ===== admAgent.json 配置（本地模型启动成功后统一生成 / 更新）=====
@@ -2282,6 +2291,7 @@ fn stop_agent_server_internal(state: &tauri::State<'_, AppState>) -> Result<(), 
         sessions.clear();
     }
     *state.active_workspace_id.lock().map_err(|e| e.to_string())? = None;
+    *state.previous_workspace_id.lock().map_err(|e| e.to_string())? = None;
     // 终止子进程（只杀本进程拉起的，共享 server 不杀）
     let old_child = state.agent_child.lock().map_err(|e| e.to_string())?.take();
     if let Some(mut child) = old_child {
@@ -2391,21 +2401,24 @@ pub async fn start_agent_server(
         eprintln!("[admAgent] 检测到已运行的 admAgent server，直接复用");
         None
     } else {
-        // 没有运行中的 server：拉起子进程（不传 --host，服务端绑定平台默认传输）
+        // 没有运行中的源码服务：拉起本次构建产生的 Go 服务端 sidecar。
         let mut cmd = tokio::process::Command::new(&agent_path);
         cmd.arg("server");
         if !workdir.is_empty() {
             cmd.arg("--cwd").arg(&workdir);
         }
-        // macOS/Linux 上 Rust 默认配置目录（~/.config/admAgent）与 Go server 的
-        // GlobalConfigData（~/.local/share/admAgent）不一致，注入 ADMAGENT_GLOBAL_DATA
-        // 让 server 读写与桌面端同步（agent_proxy / agent_vision_model 等顶层字段）
-        // 相同的文件。Windows 两侧路径本就一致，无需注入。
-        #[cfg(not(target_os = "windows"))]
-        if let Ok(dir) = adm_agent_config_dir() {
-            cmd.env("ADMAGENT_GLOBAL_DATA", dir);
+        // ADMX 使用独立传输，避免误复用仍在运行的官方 admAgent。
+		let pipe_path = transport_pipe_path(&transport);
+		cmd.env("ADMAGENT_PIPE", pipe_path);
+		// 复用桌面端配置目录，保持现有 admAgent.json 与技能配置。
+		if let Ok(dir) = adm_agent_config_dir() {
+			cmd.env("ADMAGENT_GLOBAL_DATA", dir);
+		}
+        if let Ok(path) = desktop_log_path(&app) {
+            cmd.env("ADMAGENT_DESKTOP_LOG", path);
         }
-        // 启动流程在健康检查/工作区创建阶段失败时自动终止子进程，避免错误路径留下孤儿。
+        cmd.env("ADMAGENT_DEBUG_LOGGING", if is_debug_logging_enabled() { "1" } else { "0" });
+        // 启动流程失败时自动终止子进程，避免留下孤儿。
         cmd.kill_on_drop(true);
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -2417,6 +2430,7 @@ pub async fn start_agent_server(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
+
 
         let mut child = cmd
             .spawn()
@@ -2499,6 +2513,11 @@ pub async fn start_agent_server(
         }
     }
 
+    // 复用实例由其它宿主管理，绝不通过共享传输修改它的日志开关。
+    if child.is_some() {
+        let _ = set_server_debug_logging(&probe_client, is_debug_logging_enabled()).await;
+    }
+
     // 使用前端传入的 client_id，确保 SSE 流、POST /v1/workspaces、
     // current-session 全用同一个 client_id（Go 服务端要求 current-session
     // 的 client_id 已挂活跃 SSE 流，否则返回 404 client not attached）。
@@ -2569,6 +2588,7 @@ pub async fn start_agent_server(
     }
     // 设为激活 workspace
     *state.active_workspace_id.lock().map_err(|e| e.to_string())? = Some(workspace_id.clone());
+    *state.previous_workspace_id.lock().map_err(|e| e.to_string())? = None;
 
     let host = transport.display();
     app.emit("agent-server-ready",
@@ -2710,154 +2730,94 @@ fn agent_process_exited(app: &tauri::AppHandle) -> bool {
     }
 }
 
-// ===== 调试模式：admAgent API 交互日志（运行时开关，正式发布版也可用）=====
-//
-// 由设置里的“调试模式”开关控制（Settings.debug_logging，持久化到
-// config.json）：启动时恢复、前端实时切换。关闭时 log_enabled 为 false，
-// api_debug_log 一次 atomic load 即返回，无任何开销也不产生文件。
-
-static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// 调试日志是否已开启（供 ilink.rs 的 flow_log 复用同一开关）
+// ===== 结构化日志（调试关闭仍保留 WARN/ERROR） =====
 pub fn is_debug_logging_enabled() -> bool {
-    LOG_ENABLED.load(Ordering::Relaxed)
-}
-// 日志文件句柄：None = 尚未打开 / 打开失败。开关打开时截断重建，
-// 为“每次重启软件自动清空上次日志”：重启后首次 enable 时 File::create 截断。
-static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
-
-fn log_file_cell() -> &'static std::sync::Mutex<Option<std::fs::File>> {
-    LOG_FILE.get_or_init(|| std::sync::Mutex::new(None))
+    diagnostics::debug_enabled()
 }
 
-/// 调试日志文件路径：app 数据目录（与 config.json 同处）下的 adm_api_debug.log。
-/// 不用 exe 同目录：正式安装下 Windows 的 Program Files 不可写、macOS 会污染
-/// .app 签名；app 数据目录始终可写且不影响安装包完整性。
-fn api_debug_log_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let dir = config::get_data_dir(Some(app)).ok()?;
-    Some(dir.join("adm_api_debug.log"))
-}
-
-/// 开启调试日志：首次开启（含重启后）截断重建日志文件（清空上次），
-/// 已处于开启态时幂等返回（不重复截断）——否则调试期间每次保存设置
-/// 都会把本会话已积累的日志清空（排查中断时往往会顺手改模型/参数）。
-/// 返回日志文件路径供前端展示。
-fn enable_api_debug_log(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let path = api_debug_log_path(app)?;
-    if LOG_ENABLED.load(Ordering::Relaxed) {
-        return Some(path); // 已开启：保持追加，不重复截断
-    }
-    let file = std::fs::File::create(&path).ok()?; // 截断：从关到开 / 重启后首次全新
-    if let Ok(mut cell) = log_file_cell().lock() {
-        *cell = Some(file);
-    }
-    LOG_ENABLED.store(true, Ordering::Relaxed);
-    println!("[agent] 调试日志已开启: {}", path.display());
-    Some(path)
-}
-
-/// 关闭调试日志：置位关关、释放句柄并删除日志文件，避免过期日志残留
-/// （否则“打开日志目录”会定位到一份不再更新的旧日志，容易误读）。
-fn disable_api_debug_log(app: &tauri::AppHandle) {
-    LOG_ENABLED.store(false, Ordering::Relaxed);
-    if let Ok(mut cell) = log_file_cell().lock() {
-        *cell = None;
-    }
-    if let Some(path) = api_debug_log_path(app) {
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
-/// 单行日志内容去换行 + 截断。
-fn api_log_snippet(s: &str, max: usize) -> String {
-    let flat = s.replace('\n', " ↵ ");
-    flat.chars().take(max).collect()
-}
-
-/// 将 JSON Value 中包含敏感关键词的 key（api_key/secret/password/token）的值替换为 "***"，
-/// 用于 HTTP 请求体日志脱敏，避免 API Key 等凭据明文写入 adm_api_debug.log。
-fn mask_sensitive_json(value: &serde_json::Value) -> String {
-    let mut v = value.clone();
-    mask_sensitive_in_place(&mut v);
-    api_log_snippet(&v.to_string(), 800)
-}
-fn mask_sensitive_in_place(value: &mut serde_json::Value) {
-    const SENSITIVE: &[&str] = &["api_key", "apikey", "secret", "password", "token"];
-    match value {
-        serde_json::Value::Object(map) => {
-            // 1) 字段名本身含敏感词 → 直接遮蔽其值
-            let keys_to_mask: Vec<String> = map.keys()
-                .filter(|k| {
-                    let lower = k.to_lowercase();
-                    SENSITIVE.iter().any(|sk| lower.contains(sk))
-                })
-                .cloned()
-                .collect();
-            for k in keys_to_mask {
-                if let Some(v) = map.get_mut(&k) {
-                    if !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(_)) {
-                        *v = serde_json::Value::String("***".to_string());
-                    }
-                }
-            }
-            // 2) config/set 场景：key 字段值含敏感词时，遮蔽同对象的 value 字段
-            //    body = {"scope":0,"key":"providers.xxx.api_key","value":"sk-..."}
-            let key_is_sensitive = map.get("key")
-                .and_then(|v| v.as_str())
-                .map(|s| {
-                    let lower = s.to_lowercase();
-                    SENSITIVE.iter().any(|sk| lower.contains(sk))
-                })
-                .unwrap_or(false);
-            if key_is_sensitive {
-                if let Some(v) = map.get_mut("value") {
-                    if !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(_)) {
-                        *v = serde_json::Value::String("***".to_string());
-                    }
-                }
-            }
-            for (_, v) in map.iter_mut() {
-                mask_sensitive_in_place(v);
+#[tauri::command]
+pub async fn set_debug_logging(app: tauri::AppHandle, state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), AppError> {
+    let _guard = state.agent_start_lock.lock().await;
+    let path = desktop_log_path(&app)?;
+    let previous = diagnostics::debug_enabled();
+    let owned = {
+        let mut child = state.agent_child.lock().map_err(|e| e.to_string())?;
+        child.as_mut().is_some_and(|process| matches!(process.try_wait(), Ok(None)))
+    };
+    let client = if owned {
+        Some(build_client(&AgentTransport::default_host(), Duration::from_secs(2))?)
+    } else {
+        None
+    };
+    diagnostics::configure(path, enabled).map_err(|e| e.to_string())?;
+    if let Some(client) = client {
+        if health_check(&client).await {
+            if let Err(error) = set_server_debug_logging(&client, enabled).await {
+                let _ = diagnostics::configure(desktop_log_path(&app)?, previous);
+                let _ = set_server_debug_logging(&client, previous).await;
+                return Err(error);
             }
         }
-        serde_json::Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                mask_sensitive_in_place(v);
-            }
+    }
+    Ok(())
+}
+
+fn parse_log_context(line: &str) -> (Option<String>, Option<String>, Option<u32>) {
+    let mut session = None;
+    let mut run = None;
+    let mut turn = None;
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else { continue; };
+        let value = value.trim_matches(['"', '\'', ',', ')']);
+        match key {
+            "session" | "session_id" => session = Some(value.to_string()),
+            "run" | "run_id" => run = Some(value.to_string()),
+            "step" | "turn" => turn = value.parse().ok(),
+            _ => {}
         }
-        _ => {}
+    }
+    (session, run, turn)
+}
+
+fn log_level(line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("sse !") || lower.contains("timeout") || lower.contains("warn") {
+        "WARN"
+    } else if lower.starts_with("http !") || lower.starts_with("! ") || lower.contains(" ! ") || lower.contains("error") || lower.contains("failed") || lower.contains("failure") || line.contains("失败") || line.contains("错误") {
+        "ERROR"
+    } else {
+        "INFO"
     }
 }
 
-/// 写一条 admAgent API 交互日志。开关关闭时一次 atomic load 即返回（闭包
-/// 不执行，无格式化开销）。与 devtools 控制台的 [agent] API / SSE 日志对应：
-/// 所有前端请求都经 agent_http_request 代理、所有 SSE 事件都经
-/// forward_sse_events 转发，在这两处落盘即可完整复盘对话中断问题。
-/// 行格式：`{epoch_ms} {HH:MM:SS.mmm 本地时间} {内容}`。
-/// pub(crate)：供 skills.rs 等其他页面模块复用同一日志通道。
+pub fn init_debug_logging(app: &tauri::AppHandle) {
+    let Ok(path) = desktop_log_path(app) else { return; };
+    let enabled = config::get_data_dir(Some(app)).ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("config.json")).ok())
+        .and_then(|json| serde_json::from_str::<Settings>(&json).ok())
+        .map(|settings| settings.debug_logging)
+        .unwrap_or(false);
+    if let Err(error) = diagnostics::configure(path, enabled) {
+        eprintln!("[agent] 日志初始化失败: {error}");
+    }
+}
+
 pub(crate) fn api_debug_log<F: FnOnce() -> String>(line: F) {
-    if !LOG_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    use std::io::Write;
-    if let Ok(mut cell) = log_file_cell().lock() {
-        if let Some(f) = cell.as_mut() {
-            let content = line();
-            // 空内容（如 summarize_sse_event 对噪音事件返回 None）不写，
-            // 避免产生只有时间戳的空行。
-            if content.is_empty() { return; }
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let _ = writeln!(
-                f, "{} {} {}",
-                ms, chrono::Local::now().format("%H:%M:%S%.3f"),
-                content
-            );
-        }
-    }
+    let content = line();
+    if content.is_empty() { return; }
+    let component = if content.starts_with([ '<', '!' ]) || content.starts_with("SSE ") {
+        "sse"
+    } else if content.starts_with("HTTP ") {
+        "http"
+    } else if content.starts_with("ilink:") {
+        "ilink"
+    } else {
+        "agent"
+    };
+    let (session, run, turn) = parse_log_context(&content);
+    diagnostics::log(log_level(&content), component, &content, session.as_deref(), run.as_deref(), turn);
 }
+
 
 /// 判断是否子 Agent（agent 工具嵌套调用）的 SSE 事件：其 session_id 为
 /// 复合格式 `{parentMsgId}$${toolCallId}`（tool call id 前缀随 provider 不同，
@@ -2881,43 +2841,33 @@ fn summarize_sse_event(payload: &serde_json::Value) -> Option<String> {
     let ev = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let inner = payload.pointer("/payload/type").and_then(|v| v.as_str()).unwrap_or("");
     let data = payload.pointer("/payload/payload");
-    // 取 data 下的字符串字段（数字/布尔转成字面量），缺失返回空串。
-    let field = |k: &str| -> String {
-        match data.and_then(|d| d.get(k)) {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(v) => v.to_string(),
-            None => String::new(),
-        }
-    };
+    let field = |key: &str| agent_event_label(data.and_then(|d| d.get(key)));
+    let has_error = || data.and_then(|d| d.get("error")).is_some_and(|value| {
+        !value.is_null() && value.as_str() != Some("")
+    });
     match ev {
         // 运行收尾：最关键的一条。error 非空 = 服务端报错中断；
         // cancelled = 被取消；两者皆空 = 正常收尾（叙述性 stop / 完成）。
         "run_complete" => {
-            let err = field("error");
-            let has_err = !err.is_empty() && err != "null";
-            let flag = if has_err { "! run_complete" } else { "< run_complete" };
-            let empty = field("empty_output");
-            let empty_s = if empty.is_empty() { "false" } else { empty.as_str() };
+            let flag = if has_error() { "! run_complete" } else { "< run_complete" };
             Some(format!(
-                "{} run_id={} session={} error={} cancelled={} msg_id={} empty_output={}",
-                flag, field("run_id"), field("session_id"), err, field("cancelled"), field("message_id"), empty_s
+                "{} run_id={} session={} cancelled={} msg_id={} empty_output={}",
+                flag, field("run_id"), field("session_id"), field("cancelled"), field("message_id"), field("empty_output")
             ))
         }
         // Agent 事件：错误 / 摘要（summarize）。
         "agent_event" => {
-            let err = field("error");
-            let has_err = !err.is_empty() && err != "null";
-            let flag = if has_err { "! agent_event" } else { "< agent_event" };
-            Some(format!("{} type={} session={} error={}", flag, field("type"), field("session_id"), err))
+            let flag = if has_error() { "! agent_event" } else { "< agent_event" };
+            Some(format!("{} type={} session={}", flag, field("type"), field("session_id")))
         }
         // 消息节奏：只记 created（新建 user/assistant/tool 消息），跳过 updated
         // 的流式增量（一轮上百条 thinking 是主噪音）。能看出“这轮到底产出了
         // 哪些消息”——全程只一条 assistant 无 tool = 叙述性 stop。
         "message" => {
             if inner == "created" {
-                Some(format!("< message created role={} id={}", field("role"), field("id")))
+                Some(format!("< message created role={} id={} session={}", field("role"), field("id"), field("session_id")))
             } else if inner == "deleted" {
-                Some(format!("< message deleted id={}", field("id")))
+                Some(format!("< message deleted id={} session={}", field("id"), field("session_id")))
             } else {
                 None
             }
@@ -2928,8 +2878,16 @@ fn summarize_sse_event(payload: &serde_json::Value) -> Option<String> {
         // session 快照（context_tokens/is_busy 每次 token 变化都推）、file/lsp/
         // mcp/skills 等杂项：噪音，跳过。解析失败的原始事件仍记一行以便发现异常。
         "session" => None,
-        "" if payload.get("raw").is_some() => Some(format!("< raw {}", api_log_snippet(payload.get("raw").and_then(|v| v.as_str()).unwrap_or(""), 200))),
+        "" if payload.get("raw").is_some() => Some("! unparseable SSE event".into()),
         _ => None,
+    }
+}
+
+fn agent_event_label(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) if s.len() <= 160 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:$".contains(&b)) => s.clone(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -2978,15 +2936,11 @@ pub async fn agent_http_request(
         bail!("admAgent server 未运行");
     }
     let started = std::time::Instant::now();
-    // 只读 GET 多为高频轮询（每轮 run 后刷 /agent /sessions /messages），是主噪音：
-    // 成功时不记，只在出错时留痕；改状态的操作（发消息/切模式/权限）才记请求行。
     let is_get = method.eq_ignore_ascii_case("GET");
+    let log_path = path.split(['?', '#']).next().unwrap_or("/");
     if !is_get {
-        api_debug_log(|| format!(
-            "HTTP > {} {}{}",
-            method.to_uppercase(), path,
-            body.as_ref().map(|b| format!(" body={}", mask_sensitive_json(b))).unwrap_or_default()
-        ));
+        // 请求日志仅记录方法与路径，绝不记录聊天正文或附件内容。
+        api_debug_log(|| format!("HTTP > {} {}", method.to_uppercase(), log_path));
     }
     let client = shared_agent_http_client(state.inner()).map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
     // 180s：与 admAgent 服务端图片直调识别的整体超时（describeOverallTimeout）
@@ -2996,10 +2950,13 @@ pub async fn agent_http_request(
         agent_http::send(client.as_ref(), &method, &path, body),
     )
     .await
-    .map_err(|_| "HTTP 请求超时".to_string())?
+    .map_err(|_| {
+        diagnostics::log("WARN", "http", &format!("{} {} timed out", method.to_uppercase(), log_path), None, None, None);
+        "HTTP 请求超时".to_string()
+    })?
     .map_err(|e| {
         // 网络失败一律留痕（含 GET）：连不上 server 是中断的关键线索。
-        api_debug_log(|| format!("HTTP ! {} {} 请求失败({}ms): {}", method.to_uppercase(), path, started.elapsed().as_millis(), e));
+        api_debug_log(|| format!("HTTP ! {} {} 请求失败({}ms)", method.to_uppercase(), log_path, started.elapsed().as_millis()));
         format!("HTTP 请求失败: {}", e)
     })?;
 
@@ -3007,7 +2964,7 @@ pub async fn agent_http_request(
     // 202 Accepted: /agent 发送消息（fire-and-forget）
     // 204 No Content: 删除等操作
     if status == 202 || status == 204 {
-        api_debug_log(|| format!("HTTP < {} {} {} ({}ms)", status, method.to_uppercase(), path, started.elapsed().as_millis()));
+        api_debug_log(|| format!("HTTP < {} {} {} ({}ms)", status, method.to_uppercase(), log_path, started.elapsed().as_millis()));
         return Ok(serde_json::json!({}));
     }
 
@@ -3017,7 +2974,7 @@ pub async fn agent_http_request(
         // 成功响应不 dump body（GET /messages 等会打一大坡）；只记非 GET 的一行状态+耗时。
         let result = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
         if !is_get {
-            api_debug_log(|| format!("HTTP < 200 {} {} ({}ms)", method.to_uppercase(), path, started.elapsed().as_millis()));
+            api_debug_log(|| format!("HTTP < 200 {} {} ({}ms)", method.to_uppercase(), log_path, started.elapsed().as_millis()));
         }
         return Ok(result);
     }
@@ -3027,11 +2984,7 @@ pub async fn agent_http_request(
     // 空列表/空聊天（表现为“列表加载不出来”且控制台无任何报错）
     let text = String::from_utf8_lossy(&bytes).to_string();
     let snippet: String = text.chars().take(300).collect();
-    api_debug_log(|| format!(
-        "HTTP ! {} {} {} ({}ms) err={}",
-        status, method.to_uppercase(), path, started.elapsed().as_millis(),
-        api_log_snippet(&snippet, 300)
-    ));
+    api_debug_log(|| format!("HTTP ! {} {} {} ({}ms)", status, method.to_uppercase(), log_path, started.elapsed().as_millis()));
     bail!("HTTP {} {} {}: {}", status, method.to_uppercase(), path, snippet);
 }
 
@@ -3161,6 +3114,101 @@ pub async fn update_project_memory(
     Ok(())
 }
 
+
+fn workspace_sse_retained(workspace_id: &str, active: Option<&str>, previous: Option<&str>) -> bool {
+    active == Some(workspace_id) || previous == Some(workspace_id)
+}
+
+async fn ensure_workspace_sse(app: &tauri::AppHandle, state: &AppState, workspace_id: &str) -> Result<(), AppError> {
+    let (client_id, old_task) = {
+        let mut sessions = state.agent_sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions.get_mut(workspace_id).ok_or("workspace session not found")?;
+        if session.sse_task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        session.sse_stop.store(true, Ordering::Relaxed);
+        (session.client_id.clone(), session.sse_task.take())
+    };
+    if let Some(task) = old_task {
+        task.abort();
+        let _ = task.await;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let task_stop = stop.clone();
+    let app2 = app.clone();
+    let workspace_id2 = workspace_id.to_string();
+    let client_id2 = client_id.clone();
+    let transport = AgentTransport::default_host();
+    let task = tokio::spawn(async move {
+        let _ = forward_sse_events(&app2, &transport, &workspace_id2, &client_id2, task_stop).await;
+    });
+
+    let mut sessions = state.agent_sessions.lock().map_err(|e| e.to_string())?;
+    let Some(session) = sessions.get_mut(workspace_id) else {
+        stop.store(true, Ordering::Relaxed);
+        task.abort();
+        return Err("workspace session not found".into());
+    };
+    session.sse_stop = stop;
+    session.sse_task = Some(task);
+    Ok(())
+}
+
+fn workspace_sessions_idle_payload(bytes: &[u8]) -> bool {
+    let Ok(sessions) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else { return false; };
+    sessions.iter().all(|session| session.get("is_busy").and_then(serde_json::Value::as_bool) == Some(false))
+}
+
+async fn workspace_sessions_idle(client: &agent_http::AgentHttpClient, workspace_id: &str) -> bool {
+    let path = format!("/v1/workspaces/{}/sessions", workspace_id);
+    let response = tokio::time::timeout(Duration::from_secs(2), agent_http::send(client, "GET", &path, None)).await;
+    let Ok(Ok((status, bytes))) = response else { return false; };
+    (200..300).contains(&status) && workspace_sessions_idle_payload(&bytes)
+}
+
+fn schedule_idle_sse_reap(app: tauri::AppHandle, stale_workspaces: Vec<String>) {
+    tokio::spawn(async move {
+        let Ok(client) = build_client(&AgentTransport::default_host(), Duration::from_secs(3)) else { return; };
+        for stale_id in stale_workspaces {
+            // 忙碌、网络错误或响应异常时不关流；定期重试，直到空闲或重新进入保留窗口。
+            loop {
+
+                if !workspace_sessions_idle(&client, &stale_id).await {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                // 给 run_complete 和紧随其后的 session 更新留出转发窗口，再复查一次。
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !workspace_sessions_idle(&client, &stale_id).await { continue; }
+
+                let state = app.state::<AppState>();
+                let _guard = state.agent_start_lock.lock().await;
+                let active = state.active_workspace_id.lock().map(|g| g.clone()).unwrap_or(None);
+                let previous = state.previous_workspace_id.lock().map(|g| g.clone()).unwrap_or(None);
+                if workspace_sse_retained(&stale_id, active.as_deref(), previous.as_deref()) { break; }
+                stop_workspace_sse(&state, &stale_id).await;
+                break;
+            }
+        }
+    });
+}
+
+async fn stop_workspace_sse(state: &AppState, workspace_id: &str) {
+    let task = {
+        let Ok(mut sessions) = state.agent_sessions.lock() else { return; };
+        let Some(session) = sessions.get_mut(workspace_id) else { return; };
+        session.sse_stop.store(true, Ordering::Relaxed);
+        session.sse_task.take()
+    };
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+/// 已挂载客户端保持同一 client_id；只恢复缺失或已结束的 Rust SSE 转发任务。
+
 #[tauri::command]
 pub async fn agent_subscribe_events(
     app: tauri::AppHandle,
@@ -3168,35 +3216,13 @@ pub async fn agent_subscribe_events(
     workspace_id: String,
     client_id: String,
 ) -> Result<(), AppError> {
-    let mut sessions = state.agent_sessions.lock().map_err(|e| e.to_string())?;
-    let sess = sessions.get_mut(&workspace_id).ok_or("workspace session not found")?;
-
-    // 同 workspace 重复订阅（页面挂载/断线重连）：若已有活 SSE 转发任务，直接复用。
-    // 绝不能 abort 活任务——abort 产生零流间隙，服务端 streams 计数归零立即
-    // teardown 该 workspace；若它是最后一个 workspace，整个 server 自杀退出
-    // （表现为 "admAgent 服务异常退出" + 反复重启循环）。
-    // forward_sse_events 自带断线自愈循环，无需重建。
-    if let Some(task) = &sess.sse_task {
-        if !task.is_finished() {
-            return Ok(());
-        }
+    let _guard = state.agent_start_lock.lock().await;
+    let registered_client = state.agent_sessions.lock().map_err(|e| e.to_string())?
+        .get(&workspace_id).ok_or("workspace session not found")?.client_id.clone();
+    if registered_client != client_id {
+        bail!("workspace client_id 不匹配");
     }
-    sess.sse_stop.store(true, Ordering::Relaxed);
-    let _ = sess.sse_task.take();
-
-    // 创建新的停止标志并更新 session
-    let new_sse_stop = Arc::new(AtomicBool::new(false));
-    sess.sse_stop = new_sse_stop.clone();
-
-    let transport = AgentTransport::default_host();
-
-    // 启动新的 SSE 转发任务
-    let app2 = app.clone();
-    sess.sse_task = Some(tokio::spawn(async move {
-        let _ = forward_sse_events(&app2, &transport, &workspace_id, &client_id, new_sse_stop).await;
-    }));
-
-    Ok(())
+    ensure_workspace_sse(&app, &state, &workspace_id).await
 }
 
 
@@ -3243,7 +3269,11 @@ pub fn kill_agent_session(state: &AppState) {
             if let Some(task) = &sess.sse_task { task.abort(); }
         }
         sessions.clear();
+        sessions.clear();
     }
+    if let Ok(mut active) = state.active_workspace_id.lock() { *active = None; }
+    if let Ok(mut previous) = state.previous_workspace_id.lock() { *previous = None; }
+    // 终止子进程
     // 终止子进程
     let old_child = state.agent_child.lock().ok().and_then(|mut g| g.take());
     if let Some(mut child) = old_child {
@@ -3351,23 +3381,130 @@ pub async fn create_workspace(
     Ok(AgentServerInfo { host, workspace_id, client_id })
 }
 
-/// 切换当前激活的 workspace（不停止旧 workspace 的 SSE）。
+/// 切换当前工作区，保留当前与上一工作区；其余仅在服务端确认空闲后暂停 SSE。
 #[tauri::command]
 pub async fn switch_workspace(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     workspace_id: String,
 ) -> Result<(), AppError> {
-    let sessions = state.agent_sessions.lock().map_err(|e| e.to_string())?;
-    if !sessions.contains_key(&workspace_id) {
+    let _guard = state.agent_start_lock.lock().await;
+    if !state.agent_sessions.lock().map_err(|e| e.to_string())?.contains_key(&workspace_id) {
         bail!("workspace {} 不存在", workspace_id);
     }
-    drop(sessions);
-    *state.active_workspace_id.lock().map_err(|e| e.to_string())? = Some(workspace_id);
+    ensure_workspace_sse(&app, &state, &workspace_id).await?;
+
+    let active = state.active_workspace_id.lock().map_err(|e| e.to_string())?.clone();
+    let old_previous = state.previous_workspace_id.lock().map_err(|e| e.to_string())?.clone();
+    let previous = if active.as_deref() != Some(workspace_id.as_str()) {
+        active.clone()
+    } else {
+        old_previous.filter(|id| id != &workspace_id)
+    };
+    *state.active_workspace_id.lock().map_err(|e| e.to_string())? = Some(workspace_id.clone());
+    *state.previous_workspace_id.lock().map_err(|e| e.to_string())? = previous.clone();
+
+    let stale_workspaces: Vec<String> = state.agent_sessions.lock().map_err(|e| e.to_string())?.keys()
+        .filter(|id| !workspace_sse_retained(id, Some(&workspace_id), previous.as_deref()))
+        .cloned().collect();
+    if stale_workspaces.is_empty() {
+        return Ok(());
+    }
+    schedule_idle_sse_reap(app.clone(), stale_workspaces);
     Ok(())
 }
 
 // ===== 日志管理 =====
 
+fn desktop_log_path(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
+    Ok(config::get_data_dir(Some(app))?.join("adm_api_debug.jsonl"))
+}
+
+fn server_log_path() -> Result<PathBuf, AppError> {
+    // 与 Go ServerLogPath 同一规则；日志目录与服务端配置目录相互独立。
+    if let Some(dir) = std::env::var_os("ADMAGENT_LOG_DIR").filter(|p| !p.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() { return Ok(dir.join("adm-server.jsonl")); }
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(dir).join("ADMX").join("adm-server.jsonl"));
+    }
+    Ok(dirs::home_dir().ok_or("无法确定服务端日志目录")?.join(".local/share/admx/adm-server.jsonl"))
+}
+
+fn server_log_paths() -> Result<[PathBuf; 3], AppError> {
+    Ok(diagnostics::log_paths(&server_log_path()?))
+}
+
+async fn server_log_control(client: &agent_http::AgentHttpClient, body: serde_json::Value, action: &str) -> Result<(), AppError> {
+    let (status, _) = tokio::time::timeout(Duration::from_secs(5), agent_http::send(client, "POST", "/v1/control", Some(body)))
+        .await.map_err(|_| format!("{action}超时"))?
+        .map_err(|e| format!("{action}失败: {e}"))?;
+    if !(200..300).contains(&status) { bail!("{}失败 HTTP {}", action, status); }
+    Ok(())
+}
+
+async fn set_server_debug_logging(client: &agent_http::AgentHttpClient, enabled: bool) -> Result<(), AppError> {
+    server_log_control(client, serde_json::json!({"command":"set_debug_logging","debug_logging":enabled}), "同步服务端日志开关").await
+}
+
+#[tauri::command]
+pub async fn open_server_log(app: tauri::AppHandle) -> Result<(), AppError> {
+    use tauri_plugin_opener::OpenerExt;
+    if let Some(path) = server_log_paths()?.into_iter().find(|p| p.is_file()) {
+        app.opener().open_path(path.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| format!("打开服务端日志失败: {e}"))?;
+    } else {
+        bail!("尚无服务端日志文件");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_all_logs(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), AppError> {
+    let _guard = state.agent_start_lock.lock().await;
+    let owned = {
+        let mut child = state.agent_child.lock().map_err(|e| e.to_string())?;
+        child.as_mut().is_some_and(|process| matches!(process.try_wait(), Ok(None)))
+    };
+    if owned {
+        let client = build_client(&AgentTransport::default_host(), Duration::from_secs(2))?;
+        if health_check(&client).await {
+            server_log_control(&client, serde_json::json!({"command":"clear_logs"}), "清空服务端日志").await?;
+        }
+    } else {
+        for path in server_log_paths()? {
+            diagnostics::remove_if_exists(&path).map_err(|e| format!("清空服务端日志失败: {e}"))?;
+        }
+    }
+    diagnostics::configure(desktop_log_path(&app)?, diagnostics::debug_enabled())
+        .map_err(|e| format!("打开桌面日志失败: {e}"))?;
+    diagnostics::clear().map_err(|e| format!("清空桌面日志失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_diagnostics(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+    let desktop = desktop_log_path(&app)?;
+    let server = server_log_path()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().add_filter("ZIP", &["zip"]).set_file_name("ADMX-diagnostics.zip")
+        .save_file(move |path| { let _ = tx.send(path); });
+    let Some(path) = rx.await.map_err(|_| "诊断包保存对话框失败")? else { return Ok(None); };
+    let path = path.into_path().map_err(|e| format!("获取诊断包路径失败: {e}"))?;
+    if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        bail!("诊断包必须保存为 .zip 文件");
+    }
+    let display = path.to_string_lossy().to_string();
+    tokio::task::spawn_blocking(move || {
+        // 先完整生成 ZIP 再写用户选中的文件，读日志失败不截断已存在文件。
+        let mut archive = std::io::Cursor::new(Vec::new());
+        diagnostics::write_zip(&mut archive, &desktop, &server)?;
+        std::fs::write(path, archive.into_inner()).map_err(|e| format!("保存诊断包失败: {e}"))
+    }).await.map_err(|e| format!("诊断导出任务失败: {e}"))??;
+    Ok(Some(display))
+}
 /// 弹出系统目录选择对话框，返回用户选择的目录路径
 #[tauri::command]
 pub async fn pick_workdir_folder(app: tauri::AppHandle) -> Result<String, AppError> {
@@ -3392,69 +3529,30 @@ pub async fn pick_workdir_folder(app: tauri::AppHandle) -> Result<String, AppErr
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 启动时根据持久化设置恢复调试日志开关（config.json 的 debug_logging）。
-/// 开启时截断重建日志文件 —— 实现“每次重启软件自动清空上次日志”。
-/// 在 setup 阶段调用，早于任何 admAgent 交互。
-pub fn init_debug_logging(app: &tauri::AppHandle) {
-    let data_dir = match config::get_data_dir(Some(app)) {
-        Ok(d) => d,
-        Err(_) => return,
+
+/// JS 日志只接受显式类别与级别；正文始终忽略，不进入诊断文件。
+#[tauri::command]
+pub async fn agent_debug_log(line: String) -> Result<(), AppError> {
+    let Some((category, rest)) = line.strip_prefix('[').and_then(|v| v.split_once("][")) else { return Ok(()); };
+    let Some((level, _ignored_message)) = rest.split_once(']') else { return Ok(()); };
+    if category.is_empty() || category.len() > 64 || !category.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        return Ok(());
+    }
+    let level = match level {
+        "debug" => "DEBUG", "info" => "INFO", "warn" => "WARN", "error" => "ERROR", _ => return Ok(()),
     };
-    let config_path = data_dir.join("config.json");
-    let enabled = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|json| serde_json::from_str::<Settings>(&json).ok())
-        .map(|s| s.debug_logging)
-        .unwrap_or(false);
-    if enabled {
-        enable_api_debug_log(app);
-    }
-}
-
-/// 设置调试日志开关（前端实时切换）。开启时首次截断重建日志文件（清空上次），
-/// 返回日志文件绝对路径；关闭时释放句柄并删除旧日志、返回空串。
-/// 运行时开关与编译 profile 无关，正式发布版同样生效。
-#[tauri::command]
-pub async fn set_debug_logging(app: tauri::AppHandle, enabled: bool) -> Result<String, AppError> {
-    if enabled {
-        match enable_api_debug_log(&app) {
-            Some(path) => Ok(path.to_string_lossy().to_string()),
-            None => bail!("无法创建调试日志文件"),
-        }
-    } else {
-        disable_api_debug_log(&app);
-        Ok(String::new())
-    }
-}
-
-/// 前端调试日志写入：让 JS 端把关键事件写到 adm_api_debug.log，
-/// 与 Rust 端的 api_debug_log 统一格式、统一文件。
-/// 仅在 debug_logging 开启时写入（与 api_debug_log 同一个开关）。
-#[tauri::command]
-pub async fn agent_debug_log(_app: tauri::AppHandle, line: String) -> Result<(), AppError> {
-    api_debug_log(|| format!("UI: {}", line));
+    diagnostics::log(level, category, "UI event", None, None, None);
     Ok(())
 }
 
-/// 在系统文件管理器中打开调试日志所在位置（app 数据目录）。
-/// 日志文件已存在时定位并高亮该文件；尚未生成时（未开过调试）
-/// 打开其所在目录。
+/// 在系统文件管理器中打开桌面日志的父目录。
 #[tauri::command]
 pub async fn open_debug_log_dir(app: tauri::AppHandle) -> Result<(), AppError> {
     use tauri_plugin_opener::OpenerExt;
-    let path = api_debug_log_path(&app).ok_or("无法确定调试日志路径")?;
-    if path.exists() {
-        // 文件存在：在文件管理器中定位并高亮
-        app.opener()
-            .reveal_item_in_dir(&path)
-            .map_err(|e| format!("打开日志目录失败: {}", e))?;
-    } else {
-        // 文件不存在（未开过调试）：打开所在目录
-        let dir = path.parent().ok_or("无法确定日志目录")?;
-        app.opener()
-            .open_path(dir.to_string_lossy().to_string(), None::<&str>)
-            .map_err(|e| format!("打开目录失败: {}", e))?;
-    }
+    let path = desktop_log_path(&app)?;
+    let dir = path.parent().ok_or("无法确定桌面日志目录")?;
+    app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("打开桌面日志目录失败: {e}"))?;
     Ok(())
 }
 
@@ -4741,5 +4839,21 @@ mod sse_sub_agent_filter_tests {
         assert_eq!(find_sse_boundary(&crlf), None);
         crlf.extend_from_slice(b"\r\nrest");
         assert_eq!(find_sse_boundary(&crlf), Some((8, 4)));
+    }
+
+    #[test]
+    fn workspace_sse_retains_active_and_previous_only() {
+        assert!(workspace_sse_retained("active", Some("active"), Some("previous")));
+        assert!(workspace_sse_retained("previous", Some("active"), Some("previous")));
+        assert!(!workspace_sse_retained("stale", Some("active"), Some("previous")));
+    }
+
+    #[test]
+    fn sse_idle_check_requires_explicit_idle_status_for_every_session() {
+        assert!(workspace_sessions_idle_payload(br#"[]"#));
+        assert!(workspace_sessions_idle_payload(br#"[{"is_busy":false},{"is_busy":false}]"#));
+        assert!(!workspace_sessions_idle_payload(br#"[{"is_busy":true}]"#));
+        assert!(!workspace_sessions_idle_payload(br#"[{}]"#));
+        assert!(!workspace_sessions_idle_payload(b"invalid"));
     }
 }

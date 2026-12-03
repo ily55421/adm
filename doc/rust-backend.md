@@ -15,6 +15,14 @@
 | `agent.rs` | `start_agent_server`, `stop_agent_server`, `get_agent_server_status`, `agent_http_request`, `agent_subscribe_events`, `agent_unsubscribe_events`, `check_adm_agent`, `get_adm_agent_version`, `add/list/update/delete_cloud_provider`, `probe_models_endpoint`（请求云端模型的 OpenAI 兼容 `{base}/models`，10s 超时，返回模型 ID 列表；走 Rust 是为了绕开 WebView 的 CORS，同 `fetch_skill_store`）、`check_git_repo`（撤销能力探测，见下） |
 
 - **Agent HTTP client 复用**：普通 `agent_http_request` 与 project-memory workspace 查询共享 `AppState` 中的默认本地 transport client，复用 Hyper 连接池；启动探活与 SSE 长连接仍使用各自 client，以保持各自的超时和流式生命周期。SSE 转发使用字节缓冲与事件游标，只对完整事件解码，并处理 LF / CRLF 分隔符。
+
+## 结构化日志与诊断命令
+
+- `agent_debug_log` 只接受 `[CATEGORY][level]` 元信息，不落盘前端传入的正文；桌面记录经 `diagnostics.rs` 脱敏后追加到 `<app data dir>/adm_api_debug.jsonl`。
+- `desktop_log_path` / `server_log_path`、`server_log_paths` 返回桌面与 Go sidecar 的当前日志路径及轮转代次；服务端日志目录可用绝对路径 `ADMAGENT_LOG_DIR` 覆盖。
+- `server_log_control` / `set_server_debug_logging` 只控制本进程自有 sidecar，避免修改共享实例；`open_server_log` 打开最新现存代次，`clear_all_logs` 即时清除两端与轮转文件，`open_debug_log_dir` 打开桌面日志目录。
+- `export_diagnostics` 通过保存对话框生成 ZIP，白名单重建 desktop/server JSONL，跳过损坏记录并脱敏；不会把请求体、配置值或任意附加字段带入导出包。
+- 两类日志均追加写入并按 20 MiB 轮转、保留两代；关闭调试时保留 WARN/ERROR，不删除旧记录。
 - **工作目录打开命令**：`open_workdir_folder(path)` 仅接受 `load_workdirs` 中已登记、当前存在的绝对目录，调用 `tauri_plugin_opener::OpenerExt::open_path` 使用系统文件管理器打开。无需拼接 shell 命令，不切换 Agent workspace；目录已移除、失效或打开失败时向前端返回可读错误。
 ## 关键注意事项（自升级 / 下载 / 检测）
 

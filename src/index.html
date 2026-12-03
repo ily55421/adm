@@ -101,6 +101,17 @@
       will-change: opacity;
     }
 
+    .view-container {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    .view-container[hidden] { display: none; }
+
     #hardware-bar {
       display: flex;
       align-items: center;
@@ -375,7 +386,10 @@
   <div id="view-progress"></div>
 
   <div id="app">
-    <div id="view-root"></div>
+    <div id="view-root">
+      <div id="agent-view-root" class="view-container" hidden inert></div>
+      <div id="page-view-root" class="view-container" hidden inert></div>
+    </div>
     <div id="hardware-bar">
       <div id="settings-btn" onclick="navigateTo('/settings')">
         <span class="btn-icon">&#9881;</span>
@@ -445,7 +459,7 @@
       downloadingMmproj: {},
       modelList: [],
       currentTypeFilter: "text",
-      // agent 是否正在工作（由 agent 视图 store.js syncAgentBusy 维护，用于导航拦截）
+      // Agent 是否正在工作（由 store.js 维护，切换页面不影响运行）
       agentBusy: false,
     };
 
@@ -1074,30 +1088,10 @@
       showComingSoon._t = setTimeout(function () { tip.style.display = "none"; }, 2500);
     }
 
-    // ===== 导航拦截 =====
-    // Agent 正在工作时禁止切换到其它页面（壳层底部导航统一入口）。
-    // agentBusy 由 agent 视图 store.js syncAgentBusy 维护（startRun/completeRun/cancelRun 时更新）。
+    // ===== 底部导航 =====
+    // Agent 由路由器保留挂载，切换页面时后台任务与 SSE 订阅继续工作。
     function navigateTo(path) {
-      if (window.__adm_state && window.__adm_state.agentBusy) {
-        showAgentBusyTip();
-        return;
-      }
       location.hash = "#" + path;
-    }
-
-    let _agentBusyTipTimer = null;
-    function showAgentBusyTip() {
-      let tip = document.getElementById("agent-busy-tip");
-      if (!tip) {
-        tip = document.createElement("div");
-        tip.id = "agent-busy-tip";
-        tip.className = "global-toast";
-        document.body.appendChild(tip);
-      }
-      tip.textContent = t("大模型正在工作，请勿切换页面");
-      tip.style.display = "block";
-      clearTimeout(_agentBusyTipTimer);
-      _agentBusyTipTimer = setTimeout(function () { tip.style.display = "none"; }, 2500);
     }
 
     // 暴露给视图模块（如 settings 调用）
@@ -1212,10 +1206,10 @@
     };
 
     let currentView = null;
+    let currentViewRoot = null;
+    let retainedAgentView = null;
     let renderSeq = 0;
-    // 当前已渲染路由的 path 与 path+query：用于识别「同一路由的重复渲染请求」——
-    // Agent 运行中被浏览器级导航带离页面时，会把 hash 纠正回 #/agent 并再次触发
-    // hashchange，此时视图仍在位，直接跳过可避免无谓的卸载重挂（重拉会话/消息）。
+    // 路由去重与 Agent 实例保留独立：后台完成的任务也应复用原页面。
     let currentRoutePath = null;
     let currentRouteKey = null;
     const TRANSITION_FADE_OUT_MS = 160;
@@ -1249,13 +1243,13 @@
       return new Promise(function (resolve) { setTimeout(resolve, ms); });
     }
 
-    // 路由诊断日志：把 hash 变化与拦截情况写进 adm_api_debug.log（调试模式关闭时
-    // 服务端直接丢弃，无文件开销）。用于复盘「运行中偶发跳回默认页」这类浏览器级
+    // 路由诊断仅向 Rust JSONL logger 发送类别/级别，不把正文写入文件；
+    // 关闭调试时由后端保留 WARN/ERROR、过滤 DEBUG/INFO。用于复盘浏览器级
     // 导航问题：对比相邻两行的 href 与 history.length 可判断是历史前进/后退
     // （href 无 #、len 不增）还是落到空 fragment（href 以 # 结尾）。
     function logRouteDebug(msg) {
       try {
-        if (window.__adm_invoke) window.__adm_invoke("agent_debug_log", { line: "[ROUTE] " + msg });
+        if (window.__adm_invoke) window.__adm_invoke("agent_debug_log", { line: "[ROUTE][debug]" });
       } catch (_) {}
     }
 
@@ -1277,110 +1271,109 @@
         });
       }
 
-      const route = routes[path] || routes["/agent"];
+      const resolvedPath = routes[path] ? path : "/agent";
+      const route = routes[resolvedPath];
+      const root = document.getElementById("view-root");
+      const viewRoot = document.getElementById(resolvedPath === "/agent" ? "agent-view-root" : "page-view-root");
       logRouteDebug("hashchange href=" + location.href + " len=" + history.length +
         " busy=" + !!(window.__adm_state && window.__adm_state.agentBusy) +
         " cur=" + (currentRoutePath || "-"));
 
-      // Agent 运行中禁止离开 Agent 页面：底部导航点击由 navigateTo 拦截，但浏览器级
-      // 历史导航（鼠标侧键 / Alt+← / 触控板横向滑动）与「链接拖放到页面」不经过
-      // navigateTo —— 它们会把 hash 清空或改成未知路由，路由器随后回退到默认路由
-      // （routes["/agent"]），表现为运行中界面偶发跳回默认页、Agent 视图被卸载重挂。
-      // 这里在卸载旧视图之前拦下：用 replace 纠正 hash（不新增历史记录），视图保持挂载。
-      // 仅在 Agent 视图确实挂载时生效：视图已卸载/渲染失败时不该把用户困在拦截里。
-      if (window.__adm_state && window.__adm_state.agentBusy && currentView &&
-          currentRoutePath === "/agent" && route.nav !== "agent-btn") {
-        logRouteDebug("busy 拦截离开 Agent 页面（hash=" + (location.hash || "空") + "），已回退 #/agent");
-        showAgentBusyTip();
-        if (location.hash !== "#/agent") {
-          try { location.replace("#/agent"); } catch (_) {}
-        }
+      // 同路由跳过重挂；快速切走又切回时，同时撤销旧请求留下的淡出态。
+      const routeKey = resolvedPath + "?" + queryStr;
+      setActiveNav(route.nav);
+      if (routeKey === currentRouteKey && currentView) {
+        root.classList.remove("view-leaving", "view-entering", "view-active");
+        setProgress(false);
         return;
       }
 
-      // 同一路由（含查询参数）重复请求：视图已在位，跳过渲染（避免卸载重挂与重初始化）
-      const routeKey = path + "?" + queryStr;
-      if (routeKey === currentRouteKey && currentView) return;
-
-      setActiveNav(route.nav);
-
-      const root = document.getElementById("view-root");
-
-      // 初次渲染（还没有任何 view）：跳过 fade-out，直接挂载并 fade-in
-      const isFirstRender = !currentView && !root.querySelector("[data-view-mounted]");
-
       // ===== Phase 1: fade-out 旧视图 =====
-      if (!isFirstRender) {
+      if (currentView) {
         root.classList.remove("view-active");
         root.classList.add("view-leaving");
         await sleep(TRANSITION_FADE_OUT_MS);
-        if (seq !== renderSeq) return; // 期间又路由了，丢弃
-        // 卸载旧视图
-        if (currentView && currentView.unmount) {
+        if (seq !== renderSeq) return;
+        // Agent 只隐藏，不释放 SSE、运行状态与输入草稿；其它页面正常卸载。
+        if (currentRoutePath === "/agent") {
+          if (currentView.suspend) currentView.suspend();
+        } else if (currentView.unmount) {
           try { currentView.unmount(); } catch (_) {}
         }
+        if (currentViewRoot) {
+          currentViewRoot.hidden = true;
+          currentViewRoot.inert = true;
+          if (currentRoutePath !== "/agent") currentViewRoot.innerHTML = "";
+        }
         currentView = null;
-        root.classList.remove("view-leaving");
-        // 立即清空旧内容：否则移除 view-leaving 后旧内容会从 opacity:0 淡回 1，
-        // 加载期间用户会看到"淡出→淡入→变 spinner"的闪烁
-        root.innerHTML = "";
+        currentViewRoot = null;
+        currentRoutePath = null;
+        currentRouteKey = null;
       }
 
       if (seq !== renderSeq) return;
+      root.classList.remove("view-leaving", "view-entering", "view-active");
+      // 清理可能被快速导航打断的 loading/error 页面，只隐藏 Agent，不清空它。
+      document.getElementById("agent-view-root").hidden = resolvedPath !== "/agent";
+      document.getElementById("agent-view-root").inert = resolvedPath !== "/agent";
+      document.getElementById("page-view-root").hidden = resolvedPath === "/agent";
+      document.getElementById("page-view-root").inert = resolvedPath === "/agent";
 
       // ===== Phase 2: 加载模块 + 可选 loading =====
       const loadingTimer = setTimeout(function () {
         if (seq !== renderSeq) return;
         setProgress(true);
-        renderLoadingInto(root);
+        renderLoadingInto(viewRoot);
       }, TRANSITION_LOADING_THRESHOLD_MS);
 
       let mod = null;
       let loadErr = null;
       try {
-        mod = await route.load();
+        mod = resolvedPath === "/agent" && retainedAgentView ? { default: retainedAgentView } : await route.load();
       } catch (e) {
         loadErr = e;
       }
       clearTimeout(loadingTimer);
+      if (seq !== renderSeq) return;
       setProgress(false);
 
-      if (seq !== renderSeq) return; // 加载期间路由已切换，本次渲染作废
-
       // ===== Phase 3: 挂载并 fade-in =====
-      root.innerHTML = "";
+      if (resolvedPath !== "/agent" || !retainedAgentView) viewRoot.innerHTML = "";
 
       if (loadErr) {
         console.error("[index] 加载视图失败:", loadErr);
-        renderErrorInto(root, loadErr);
+        renderErrorInto(viewRoot, loadErr);
         return;
       }
 
       try {
         const view = mod.default;
-        console.log("[index] 加载视图模块:", path);
-        // mount 成功后才记账 currentView：mount 抛错时不把坏视图暴露给后续导航
-        view.mount(root, params);
+        console.log("[index] 加载视图模块:", resolvedPath);
+        if (resolvedPath === "/agent" && retainedAgentView) {
+          if (view.resume) view.resume(params);
+        } else {
+          view.mount(viewRoot, params);
+          if (resolvedPath === "/agent") retainedAgentView = view;
+        }
+        // mount 成功后才记账：失败页面允许下次导航重试。
         currentView = view;
-        currentRoutePath = path;
+        currentViewRoot = viewRoot;
+        currentRoutePath = resolvedPath;
         currentRouteKey = routeKey;
-        // 给视图一个标记，便于下次识别 isFirstRender
-        const first = root.firstElementChild;
+        const first = viewRoot.firstElementChild;
         if (first) first.setAttribute("data-view-mounted", "1");
-        // 进入态：先 opacity 0，下一帧加 view-active 触发 transition
         root.classList.add("view-entering");
         await nextFrame();
         if (seq !== renderSeq) return;
         root.classList.remove("view-entering");
         root.classList.add("view-active");
-        // fade-in 完成后清理标记（保留 class 让后续切走还能 fade-out）
         setTimeout(function () {
           if (seq === renderSeq) root.classList.remove("view-active");
         }, TRANSITION_FADE_IN_MS + 30);
-        console.log("[index] 视图已挂载:", path);
+        console.log("[index] 视图已挂载:", resolvedPath);
       } catch (e) {
         console.error("[index] 挂载视图失败:", e);
-        renderErrorInto(root, e);
+        renderErrorInto(viewRoot, e);
       }
     }
 
@@ -1394,7 +1387,6 @@
         setupAppUpdateProgressListener();
         systemInfo = await window.__adm_systemInfoPromise;
         updateHardwareBar();
-        setActiveNav("agent-btn");
         console.log("[index] 系统信息获取完成:", systemInfo);
       } catch (e) {
         console.error("[index] 获取系统信息失败:", e);

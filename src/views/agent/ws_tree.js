@@ -14,7 +14,7 @@ import { t as _t } from "../../i18n.js";
 import { S, invoke, store } from "./store.js";
 import { escapeHtml } from "./utils.js";
 import { showConfirm, reportError, showInfo } from "./ui.js";
-import { selectConversation, newConversation, clearAllConversations, isClearAllInFlight, handleConvAction } from "./session.js";
+import { selectConversation, newConversation, clearAllConversations, isClearAllInFlight, handleConvAction, invalidateConversationSelection, loadConversations, isConversationListLoading, hasConversationListError } from "./session.js";
 import { switchToWorkspace, doSwitchWorkDir, fetchWorkdirs } from "./workspace.js";
 
 // 每个展开的工作区默认显示的会话条数，超出部分折叠进「还有 N 个」
@@ -155,12 +155,8 @@ async function ensureSwitched(path) {
   switchingPath = path;
   try {
     var wsId = wsIdFor(path);
-    if (wsId) {
-      await switchToWorkspace(wsId, path);
-    } else {
-      await doSwitchWorkDir(path);
-    }
-    return true;
+    if (wsId) return await switchToWorkspace(wsId, path);
+    return await doSwitchWorkDir(path);
   } finally {
     switchingPath = null;
   }
@@ -246,7 +242,14 @@ function ensureTreeDelegation(container) {
         showAll[path] = !showAll[path];
         renderWorkspaceTree();
       } else if (action === "load") {
-        ensureSwitched(path);
+        (async function() {
+          var wasActive = activePath() === path;
+          if (!(await ensureSwitched(path))) return;
+          if (wasActive) {
+            var wsId = S.serverInfo && S.serverInfo.workspace_id;
+            if (wsId) loadConversations(false, wsId);
+          }
+        })();
       }
       return;
     }
@@ -299,11 +302,12 @@ function renderWorkspaceTree() {
 
   // SSE 会频繁刷新列表；内容相同直接保留 DOM，避免悬停、焦点与滚动跳动。
   if (activeWs && expanded[activeWs] === undefined) expanded[activeWs] = true;
+
   var signature = JSON.stringify(dirs.map(function(d) {
     var sessions = sessionsFor(d.path);
     var wsId = wsIdFor(d.path);
     return [d.path, d.is_default, d.path === activeWs, !!expanded[d.path], !!showAll[d.path],
-      wsId, S.currentConvId, isClearAllInFlight(), sessions && sessions.map(function(c) {
+      wsId, S.currentConvId, isClearAllInFlight(), isConversationListLoading(wsId), hasConversationListError(wsId), sessions && sessions.map(function(c) {
         return [c.id, c.title, c.name, runStateOf(sessions, wsId, c.id)];
       })];
   }));
@@ -384,19 +388,38 @@ function renderWorkspaceTree() {
     if (isExpanded) {
       var listWrap = document.createElement("div");
       listWrap.className = "ws-sessions";
+      var isLoading = isConversationListLoading(wsId);
+      var hasError = hasConversationListError(wsId);
+      if (isLoading) {
+        var loading = document.createElement("div");
+        loading.className = "ws-empty-hint";
+        loading.textContent = _t("加载中…");
+        listWrap.appendChild(loading);
+      } else if (hasError) {
+        var retry = document.createElement("button");
+        retry.className = "ws-more-btn";
+        retry.setAttribute("data-ws-action", "load");
+        retry.setAttribute("data-ws-path", path);
+        retry.textContent = _t("加载失败，点击重试");
+        listWrap.appendChild(retry);
+      }
       if (sessions === null) {
-        // 未访问过：无池化数据，需创建 workspace 才有会话列表
-        var loadHint = document.createElement("button");
-        loadHint.className = "ws-more-btn";
-        loadHint.setAttribute("data-ws-action", "load");
-        loadHint.setAttribute("data-ws-path", path);
-        loadHint.textContent = _t("加载会话");
-        listWrap.appendChild(loadHint);
+        if (!isLoading && !hasError) {
+          // 未访问过：无池化数据，需创建 workspace 才有会话列表。
+          var loadHint = document.createElement("button");
+          loadHint.className = "ws-more-btn";
+          loadHint.setAttribute("data-ws-action", "load");
+          loadHint.setAttribute("data-ws-path", path);
+          loadHint.textContent = _t("加载会话");
+          listWrap.appendChild(loadHint);
+        }
       } else if (sessions.length === 0) {
-        var empty = document.createElement("div");
-        empty.className = "ws-empty-hint";
-        empty.textContent = _t("暂无会话");
-        listWrap.appendChild(empty);
+        if (!isLoading && !hasError) {
+          var empty = document.createElement("div");
+          empty.className = "ws-empty-hint";
+          empty.textContent = _t("暂无会话");
+          listWrap.appendChild(empty);
+        }
       } else {
         var shown = showAll[path] ? sessions : sessions.slice(0, PREVIEW_COUNT);
         var convList = /** @type {any[]} */ (shown);

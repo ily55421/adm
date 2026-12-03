@@ -14,31 +14,24 @@
    viva `dev` / `package`、`go build -tags vivahead` 等原生构建/打包命令；编译与发布只走下面的
    `src/` + `src-tauri/` 与 `pnpm tauri *`。
 
-### admAgent（Go，`admAgent/` 目录内执行）
-- `go build ./...` — 编译检查
-- `go test ./internal/... -count=1` — 全量单测（Windows 上 `internal/shell` 的 shebang 测试依赖 /bin/bash、`internal/server` 与 `internal/backend`（`TestBackend_ReloadSkills`）偶发 TempDir 句柄/文件锁抖动，属环境问题可忽略——均可在未改动的 HEAD 上复现）
-- `go test ./internal/agent/ -run 'TestName' -count=1` — 单个测试
-- `scripts/eval.sh` / `scripts/eval.ps1` — agent 行为 eval（手动入口，**不接入构建链路**；退出码 0 通过 / 1 回归 / 2 跳过）。判分器自测：`go test ./internal/eval/ -count=1`
-- `build.ps1` — Windows 构建脚本；改完 Go 代码必须重新编译打包 sidecar 才在 ADM 里生效
-- 运行时日志：`%LOCALAPPDATA%\admAgent\cache\admAgent.log`（Windows）/ `~/.cache/admAgent/admAgent.log`（macOS、Linux）。单文件、每次启动截断重写（`GlobalLogPath()`），直接读内容为准；注意 Windows 目录列表可能显示 0 字节。panic 栈单独写同目录 `admAgent-panic.log`（只追加、超 8MB 轮转 `.prev`；回合 goroutine 的 recover 与 runtime fatal 都进这里），排查“对话突然中断 / 服务异常退出”先看它。排查“对话突然中断”类问题 grep `Loop step response|ending turn|nudg`：`text_bytes=0` 但 `output_tokens` 很大 = 模型输出全部漏进 reasoning（典型为 localModel 在 40k+ 上下文下退化）
+### ADMX Agent server（Go，`server/` 目录）
+- `go test ./... -count=1` — 服务端全量单测；先 `Push-Location .\server`，结束后 `Pop-Location`
+- `pnpm agent:build` — 按 `TAURI_ENV_TARGET_TRIPLE` 本地构建源码 sidecar；Tauri dev/build 钩子也会自动调用
+- 用户要求的 Tauri Windows 打包：GNU 工具链使用 `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu` 与 WinLibs，执行 `pnpm tauri build --target x86_64-pc-windows-gnu --bundles nsis`
+- 服务端日志写入 `ADMAGENT_GLOBAL_DATA` 指定的 ADMX 数据目录；不得读取或写入真实用户配置来做测试。
 
 ## 硬规则（违反会返工）
 
-1. **先确认改动目标**：桌面端 = `src/` + `src-tauri/`（Tauri 承载的 Web/HTML 前端，唯一交付目标），TUI / 服务端 = `admAgent/`；未经明确指示不混改两端。
-2. **`admAgent/` 目录只读**：需要结论先搜源码；确认是 admAgent 的问题时，列出问题与改动点交给用户审核，不要直接改。
-3. **改完 Go 代码必须重新编译并推送 sidecar**（`admAgent/build.ps1` → `pnpm agent:push`）才在 ADM 里生效。
-4. 前端改动跑 `pnpm typecheck`；仓库没有 linter / formatter / 测试框架，不要新增。
+1. **先确认改动目标**：桌面端 = `src/` + `src-tauri/`；Agent server = `server/`；未经明确指示不混改冻结目录。
+2. **`desktop/` 与上游官方源码目录只读**：`desktop/` 原生 GUI 已弃用冻结，不构建、不修复；上游 `admAgent/` 源码不存在于本仓库。
+3. **改完 Go 代码先测试再编译本地 sidecar**：在 `server/` 运行 `go test ./... -count=1`；Tauri 构建钩子从 `server/` 重编，禁止推送 `adm-binaries` 二进制。
+4. 前端改动跑 `pnpm typecheck`；仓库没有独立 linter/formatter，不要新增。
 5. **代码改动必须同步更新对应文档**：同一次改动里改完，映射表见 [`doc/conventions.md`](doc/conventions.md#文档同步更新强制)；行为/契约变了而文档没跟，视为改动未完成。
 6. 复杂问题排查需要日志时，按 `doc/conventions.md` 的类型标记写 `adm_api_debug.log`。
-7. **ADMX 是单独实例，原生 GUI 前端（`desktop/`，ADMX/viva）已弃用**：
-   - **ADMX 是单独实例**：桌面端只此一种交付形态，独立实例、独立运行，不与任何其他形态共用进程或数据，不存在与主线冲突的多桌面实例问题。
-   - **服务端与前端已合并**：后端与前端统一在 Tauri 主线 `src/` + `src-tauri/` 单包交付，不再有分开维护的前后端。
-   - **前端 UI 采用网页 HTML（website 版本）**：桌面端界面即 `website/` 的网页 HTML 版本，由 Tauri 承载加载，是唯一 UI 来源。
-   - `desktop/` 原生 GUI 前端**弃用**：不新增功能、不做兼容性修复、不改构建/发布链路（CI 与脚本本来也未引用）；除非用户明确要求，不要再动 `desktop/`。
-   - **编译/开发/打包只认 `src/` + `src-tauri/` 与 `pnpm tauri *`**；`desktop/` 的 `go build`、
-     viva `dev` / `package`、无头自检等原生链路一律不得再用于交付。ADMX 0.9.1 仅为历史安装实例，不再迭代。
-   - `desktop/internal/server`（admAgent 内嵌还原）随之冻结：它是已验证的实验成果与参考资料，不是交付物；
-     「服务端能力以内嵌方式提供」的需求以此文档留档，后续如重启需用户显式要求。
+7. **交付只走 ADMX Tauri 主线**：`src/` + `src-tauri/` 与 `server/` 源码单包交付；服务端仍以本地独立子进程运行并通过 pipe/socket 提供 HTTP/SSE。
+   - ADMX 为独立实例，独立运行，不与其他形态共用进程或数据。
+   - `desktop/` 原生 GUI 和 `desktop/internal/server` 还原实现已冻结，只作历史参考，不进入构建/发布链路。
+   - `adm-binaries/` 的本地旧归档须保留但不参与构建、推送或覆盖升级。
 
 ## 文档索引
 
@@ -52,14 +45,14 @@
 | [`doc/admAgent-server.md`](doc/admAgent-server.md) | 服务端 loop 抖动恢复、压缩与事实块、系统提示词预算与提示词缓存、归档编号、决策模式、工具与权限边界（撤销清理的会话 ID 校验、bash 只读白名单、工作区包含性判断、符号链接、LSP 通知路径）、代理链路、配置词表 |
 | [`doc/admAgent-context-compaction-flow.md`](doc/admAgent-context-compaction-flow.md) | 压缩机制全流程：触发路径、参数派生、Summarize 13 步、取回通路、熔断与日志、审核风险点 |
 | [`doc/agent-settings.md`](doc/agent-settings.md) | Agent 设置项、推理强度与思考开关、云端模型 `can_reason`、开关写入链路 |
-| [`doc/build-and-release.md`](doc/build-and-release.md) | CI、构建与发布、内置 admAgent 分发、Linux 打包/更新链路 |
-| [`doc/conventions.md`](doc/conventions.md) | 工作边界、工作目录功能归属、代码↔文档同步映射表（改动收尾必查）、调试日志格式与标记 |
+| [`doc/source-agent-server.md`](doc/source-agent-server.md) | ADMX 源码 Agent server 的构建、配置缓存、job_output、LSP、推理档位降级边界 |
+| [`doc/build-and-release.md`](doc/build-and-release.md) | `server/` 源码 sidecar、CI、各平台构建与发布 |
 | [`doc/server-api.md`](doc/server-api.md) | admAgent HTTP API（服务端权威文档） |
 | [`doc/adm-server-embedded.md`](doc/adm-server-embedded.md) | **已冻结**：原生 desktop/internal/server 内嵌还原成果；服务端能力留档参考，非交付物 |
 | [doc/adm-server-embedded-parity.md](doc/adm-server-embedded-parity.md) | **进行中**：内嵌服务端补成完整实现（排除 llama.cpp）；差分基座 scripts/parity/capture-parity.ps1（含 MCP 夹具）、与原版对拍（Stage 0–7 已全部交付，61 步 0 差异；后续无预设计划，新差距另开阶段） |
 | [`doc/admx-fork-rebrand.md`](doc/admx-fork-rebrand.md) | **现行 Tauri/ADMX 主线**：应用名/标识符/图标/底栏导航/自升级与原版 ADM 的差异、Git Bash 打包坑 |
-| [`doc/admx-server-baseline.json`](doc/admx-server-baseline.json) | 服务端同步基准快照：由 `scripts/server-baseline.ps1` 生成，记录交付 sidecar（包/哈希/模块伪版本）、安装实例、内嵌还原源码树哈希与差分口径，服务端更新后重跑逐字段 diff |
-| [`doc/admAgent-eval-harness-plan.md`](doc/admAgent-eval-harness-plan.md) | agent 行为 eval：`admAgent eval` + `scripts/eval.{ps1,sh}`、任务/判分器定义、基线判定 |
+| [`doc/admx-server-baseline.json`](doc/admx-server-baseline.json) | 历史快照：ADMX 0.8.4 使用的官方二进制 sidecar 基准；本版源码 server 另看 `scripts/server-baseline.ps1` 输出 |
+| [`doc/admAgent-eval-harness-plan.md`](doc/admAgent-eval-harness-plan.md) | 上游 admAgent 行为 eval 的历史方案，当前源码 server 以 `server/` Go tests 与 parity harness 验证 |
 | `doc/llamacpp.txt` / `doc/llamacpp-macos.txt` | llama-server CLI 启动参数 |
 | `doc/model_list.json` | 模型清单 |
 
@@ -76,9 +69,9 @@
 ## 项目结构
 
 - **项目结构**：
-  - `admAgent/` — Go TUI（Bubbletea/lipgloss/ultraviolet）+ 共享后端服务器（Go），两个前端共用此 server
+  - `server/` — ADMX Agent server Go 源码与 `cmd/admAgent` 入口，Tauri 构建时本地编译为 sidecar
   - `src/` + `src-tauri/` — Tauri 桌面端（vanilla JS 前端 + Rust 后端）——**唯一交付目标**
-  - `desktop/` — 原生 GUI（ADMX/viva）**已弃用冻结**（见硬规则 7）；保留代码与文档作参考，未进 CI/发布链路
+  - `desktop/` — 原生 GUI（ADMX/viva）**已弃用冻结**；保留为历史参考，不进构建/发布链路
   - `website/` — 营销官网落地页（非桌面 UI）
-  - `adm-binaries/` — 二进制仓库（ADM 与 admAgent 共用；本地 clone 由编译产物直写，`pnpm agent:push` 强制覆盖远端，CI 自动 checkout 到同名目录）
-  - `scripts/` — 工具脚本
+  - `adm-binaries/` — 本地可选旧官方二进制归档，不参加 Tauri 构建、不推送、不覆盖
+  - `scripts/` — 源码 sidecar 构建、基准、签名与其它工具脚本

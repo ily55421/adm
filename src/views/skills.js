@@ -390,10 +390,10 @@ const template = `
 
 // ===== 通用 UI =====
 
-/** 调试日志（走 Rust 端 agent_debug_log → adm_api_debug.log，自动加 UI: 前缀与时间戳） */
+/** 调试日志只写入事件类别和级别，不记录消息正文。 */
 function apiLog(level, msg) {
   console.log("[skills][" + level + "] " + msg);
-  if (invoke) invoke("agent_debug_log", { line: "[skills][" + level + "] " + msg }).catch(function () {});
+  if (invoke) invoke("agent_debug_log", { line: "[SKILLS][" + level + "]" }).catch(function () {});
 }
 
 /** 轻提示（3s 自动消失） */

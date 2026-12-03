@@ -9,7 +9,7 @@ import { api } from "./agent/api.js";
 import { generateUUID, isFullyAtBottom, autoResize, $input } from "./agent/utils.js";
 import { updateStatusBar, updateContextUsage, updateSendButton, exitManualScrollMode, startSendSafetyTimer, clearSendSafetyTimer, showError, showWarning, showInfo, showConfirm, showCopyPasteMenu, updateScrollBottomBtn, reportError, showInitProgress, hideInitProgress } from "./agent/ui.js";
 import { loadConversations, selectConversation, toggleOutlinePanel, setOutlinePanelOpen, renderConversationList } from "./agent/session.js";
-import { syncWorkingIndicator, onAreaScroll, scrollChatToBottom, beginSelectGuard, endSelectGuard, resetSelectGuard } from "./agent/render.js";
+import { renderMessages, syncWorkingIndicator, onAreaScroll, scrollChatToBottom, beginSelectGuard, endSelectGuard, resetSelectGuard } from "./agent/render.js";
 import { sendMessage, cancelCurrentRun, sendMessageWithFiles } from "./agent/send.js";
 import { setupSSEListener, cancelScheduledLoadTools, cancelRunCompleteFallback, cancelDiscardFallback } from "./agent/sse.js";
 import { syncModeToServer } from "./agent/permission.js";
@@ -244,12 +244,12 @@ async function _doInit(seq) {
   initSkillSelector().catch(function(e) { console.warn("[agent] initSkillSelector 失败:", e); });
 
   // 发送态对账：S 是模块级状态，isSending/activeRun 跨挂载周期残留；
-  // unmount 期间 SSE 监听器已解绑，run_complete 在页面切走时到达会永久丢失，
-  // 重新挂载后必须以服务端 is_busy 为准校准，否则「正在思考」永远卡住
+  // 真正 unmount 后 SSE 监听器已解绑，期间的 run_complete 可能丢失；
+  // 重新挂载需按服务端状态校准。底部 Tab 切换保留实例，不经过此路径。
   await reconcileSendingState();
 
-  // PDF 批次泵对账：页面切走期间 run_complete 会丢（见上），按服务端 is_busy
-  // 决定续跑剩余批次（已空闲 = 事件丢失）或终止（目标会话已切换）
+  // PDF 批次泵对账：真正卸载后按服务端 is_busy 决定续跑剩余批次
+  // （已空闲 = 事件丢失）或终止（目标会话已切换）。底部切页仍接收完成事件。
   await reconcilePdfBatching();
 
   // 检查项目初始化引导（fire-and-forget；内部已自带 try/catch，加 .catch 仅防
@@ -542,13 +542,23 @@ function bindEvents() {
     $input(id).addEventListener("change", applySettings);
   });
 
-  // 打开调试日志目录（在系统文件管理器中定位 adm_api_debug.log）
-  document.getElementById("settings-open-log-dir").addEventListener("click", async function() {
-    try {
-      await invoke("open_debug_log_dir");
-    } catch (e) {
-      reportError(e, { prefix: _t("打开日志目录失败: ") });
-    }
+  // 日志快捷操作：打开桌面/服务端日志、导出脱敏诊断包、二次确认清空。
+  document.getElementById("settings-open-log-dir").addEventListener("click", function() {
+    invoke("open_debug_log_dir").catch(function(e) { reportError(e, { prefix: _t("打开桌面日志目录失败: ") }); });
+  });
+  document.getElementById("settings-open-server-log").addEventListener("click", function() {
+    invoke("open_server_log").catch(function(e) { reportError(e, { prefix: _t("打开服务端日志失败: ") }); });
+  });
+  document.getElementById("settings-export-diagnostics").addEventListener("click", function() {
+    invoke("export_diagnostics").then(function(path) {
+      if (path) showInfo(_t("脱敏诊断包已导出: ") + path);
+    }).catch(function(e) { reportError(e, { prefix: _t("导出诊断包失败: ") }); });
+  });
+  document.getElementById("settings-clear-logs").addEventListener("click", function() {
+    showConfirm(_t("确定清空桌面与服务端的所有 JSONL 日志吗？此操作不可撤销。"), function() {
+      invoke("clear_all_logs").then(function() { showInfo(_t("所有日志已清空")); })
+        .catch(function(e) { reportError(e, { prefix: _t("清空日志失败: ") }); });
+    });
   });
 
   // 从所有设置弹窗字段读取并保存（即时生效，弹窗保持打开）
@@ -560,9 +570,7 @@ function bindEvents() {
     S.settings.agent_allow_all_tools = $input("settings-allow-all-tools").checked;
     // 同目录多会话并行：纯桌面端发送策略（服务端本就按会话分发），无需同步服务端
     S.settings.agent_concurrent_sessions = $input("settings-concurrent-sessions").checked;
-    // 调试模式：先同步后端开关（实时生效 + 开启时首次截断日志），再随 settings 持久化。
-    // 后端切换失败（如日志文件创建失败）时必须回滚状态，否则会把 debug_logging=true
-    // 写盘，造成“勾选着、配置为开、实际没记录”的假开启态（且跨重启延续）。
+    // 调试模式切换由后端 JSONL logger 应用，关闭时 WARN/ERROR 仍保留。
     var debugLogging = $input("settings-debug-logging").checked;
     try {
       await invoke("set_debug_logging", { enabled: debugLogging });
@@ -570,9 +578,11 @@ function bindEvents() {
       setLogEnabled(debugLogging);
     } catch (e) {
       console.warn("[agent] 切换调试日志失败:", e);
-      S.settings.debug_logging = false;
-      $input("settings-debug-logging").checked = false;
-      reportError(e, { prefix: _t("开启调试日志失败: ") });
+      S.settings.debug_logging = !debugLogging;
+      $input("settings-debug-logging").checked = !debugLogging;
+      reportError(e, { prefix: _t("切换调试日志失败: ") });
+      await saveSettings();
+      return;
     }
     await saveSettings();
     updateModelBtn();
@@ -585,7 +595,7 @@ function bindEvents() {
   }
 
   // 云端模型管理已独立成页（底部导航「云端模型」）：模型下拉底部的「+ 添加云端模型」
-  // 入口直接跳转过去并自动打开添加弹窗（Agent 运行中由路由拦截，不离开本页）
+  // 入口直接跳转过去并自动打开添加弹窗；Agent 保留在后台继续运行。
   setAddCloudModelHandler(function() {
     location.hash = "#/cloud?add=1";
   });
@@ -635,8 +645,8 @@ function bindEvents() {
     var input = document.createElement("input");
     input.type = "file";
     input.multiple = true;
-    // 仅支持图片 + 文本类 + PDF 附件（与 attach.js 白名单一致）；PDF 由前端转成图片后发送，其余格式提示"暂不支持"
-    input.accept = "image/*,.pdf,.txt,.log,.md,.markdown,.json,.csv,.xml,.yaml,.yml,.ini,.conf,.env,.sql,.js,.mjs,.ts,.py,.go,.rs,.java,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.bat,.ps1,.html,.css,.scss";
+    // 支持图片、JSONL/NDJSON、常见文本与 PDF（PDF 由前端转成图片后发送）。
+    input.accept = "image/*,.pdf,.txt,.log,.md,.markdown,.json,.jsonl,.ndjson,.csv,.xml,.yaml,.yml,.ini,.conf,.env,.sql,.js,.mjs,.ts,.py,.go,.rs,.java,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.bat,.ps1,.html,.css,.scss";
     // 必须挂到 DOM 上，否则 macOS WKWebView 可能因 GC 回收游离元素导致 onchange 不触发
     input.style.display = "none";
     document.body.appendChild(input);
@@ -960,6 +970,33 @@ function stopStallWatchdog() {
   if (stallWatchdogTimer) { clearInterval(stallWatchdogTimer); stallWatchdogTimer = 0; }
 }
 
+// 底部页面切换保留 Agent 实例；恢复时只刷新外部配置，不重建会话或 SSE。
+var agentInitPromise = null;
+var resumeSeq = 0;
+async function refreshResumedView() {
+  var seq = ++resumeSeq;
+  var initSeq = S.initSeq;
+  await agentInitPromise;
+  if (seq !== resumeSeq || initSeq !== S.initSeq) return;
+  var results = await Promise.allSettled([
+    invoke("load_settings"),
+    invoke("list_cloud_providers"),
+  ]);
+  if (seq !== resumeSeq || initSeq !== S.initSeq) return;
+  if (results[0].status === "fulfilled" && results[0].value) {
+    S.settings = results[0].value;
+    setLogEnabled(!!S.settings.debug_logging);
+  }
+  if (results[1].status === "fulfilled" && Array.isArray(results[1].value)) S.providers = results[1].value;
+  await Promise.all([refreshServerProviders(), refreshAgentInfo(), loadTools()]);
+  if (seq !== resumeSeq || initSeq !== S.initSeq) return;
+  updateModelDropdown();
+  updateSettingsUI();
+  updateDecisionModeUI();
+  updateReasoningUI();
+  renderVisionModelSelect();
+}
+
 export default {
   template,
   mount(root, params) {
@@ -992,12 +1029,29 @@ export default {
     // - 任何阶段异常都被 catch → reportError → finally 清 loading UI
     // - 此处的 .catch 仅作为防御层：理论上 init() 不会 reject
     //   （除非 try 块自身抛出导致同步路径异常），仍兜底 hide 一次进度条
-    init().catch(function(e) {
+    agentInitPromise = init().catch(function(e) {
       console.error("[agent] init() 兜底异常（init 内部 catch 未接住）:", e);
       hideInitProgress();
     });
   },
+  suspend() {
+    resumeSeq++;
+    resetSelectGuard();
+    closeWorkspaceMenu();
+    var active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest(".agent-root")) active.blur();
+  },
+  resume() {
+    updateRoundMaxHeight();
+    renderMessages();
+    updateSendButton();
+    updateContextUsage();
+    refreshResumedView().catch(function(e) {
+      console.warn("[agent] 恢复页面配置刷新失败:", e);
+    });
+  },
   unmount() {
+    resumeSeq++;
     // 解除窗口 resize 监听（聊天区尺寸变化时刷新轮容器 max-height）
     window.removeEventListener("resize", onResizeUpdateRoundMaxHeight);
     if (roundMaxHeightObserver) {

@@ -6,8 +6,8 @@
 //! HTTP/1.1 请求（含 SSE 长连接流）。
 //!
 //! 默认地址与 Go 侧保持一致（这样多客户端/多实例共享同一 server）：
-//! - Windows：`\\.\pipe\admAgent-<sid>.sock`（sid = 当前用户 SID）
-//! - macOS/Linux：`<XDG_RUNTIME_DIR | temp_dir>/admAgent-<uid>.sock`，
+//! - Windows：`\\.\pipe\admxAgent-<sid>.sock`（sid = 当前用户 SID）
+//! - macOS/Linux：`<XDG_RUNTIME_DIR | temp_dir>/admxAgent-<uid>.sock`，
 //!   路径超 104 字节（macOS sun_path 上限）时回退 `/tmp`。
 
 use std::future::Future;
@@ -31,7 +31,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 pub enum AgentTransport {
     /// Unix domain socket 路径（macOS / Linux）
     Unix(PathBuf),
-    /// Windows 命名管道路径，如 `\\.\pipe\admAgent-<sid>.sock`
+    /// Windows 命名管道路径，如 `\\.\pipe\admxAgent-<sid>.sock`
     NamedPipe(String),
 }
 
@@ -41,7 +41,7 @@ impl AgentTransport {
         #[cfg(target_os = "windows")]
         {
             let sid = current_user_sid().unwrap_or_default();
-            AgentTransport::NamedPipe(format!(r"\\.\pipe\admAgent-{}.sock", sid))
+            AgentTransport::NamedPipe(format!(r"\\.\pipe\admxAgent-{}.sock", sid))
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -50,16 +50,16 @@ impl AgentTransport {
             let dir = std::env::var("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| std::env::temp_dir());
-            let mut path = dir.join(format!("admAgent-{}.sock", uid));
+            let mut path = dir.join(format!("admxAgent-{}.sock", uid));
             // macOS sun_path 上限 104 字节：超长回退 /tmp（对齐 Go 逻辑）
             if path.as_os_str().len() > 104 {
-                path = PathBuf::from("/tmp").join(format!("admAgent-{}.sock", uid));
+                path = PathBuf::from("/tmp").join(format!("admxAgent-{}.sock", uid));
             }
             AgentTransport::Unix(path)
         }
     }
 
-    /// 展示用地址（对齐 Go 的 host URL 格式，如 `unix:///tmp/admAgent-501.sock`）
+    /// 展示用地址（如 `unix:///tmp/admxAgent-501.sock`）
     pub fn display(&self) -> String {
         match self {
             AgentTransport::Unix(p) => format!("unix://{}", p.display()),

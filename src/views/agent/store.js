@@ -26,7 +26,7 @@ export const listen = window.__adm_listen;
 // store.js 不能直接 import log.js（log.js 用 window.__adm_invoke 不依赖 store，
 // 但为避免未来循环依赖风险，直接内联写日志）
 function _log(level, cat, msg) {
-  try { invoke("agent_debug_log", { line: "[" + cat + "][" + level + "] " + msg }).catch(function() {}); } catch (_) {}
+  try { invoke("agent_debug_log", { line: "[" + cat + "][" + level + "]" }).catch(function() {}); } catch (_) {}
   console.log("[agent][" + cat + "] " + msg);
 }
 
@@ -418,10 +418,10 @@ class Store {
   }
 
   // ===== 运行状态（按会话登记） =====
-  // 同步「agent 是否正在工作」到共享状态，供壳层（index.html）导航拦截使用。
+  // 同步「agent 是否正在工作」到共享状态，供壳层诊断使用，不阻止页面导航。
   // 语义：任一 workspace 正在运行即视为工作中——sse.js 对后台 workspace 事件也
   // 会调 completeRun/startRun，若只按单个 ws 判断，后台 run 结束会错误清除
-  // agentBusy，导致激活 workspace 还在跑时导航拦截失效。
+  // agentBusy，掩盖其它 workspace 仍在运行的状态。
   syncAgentBusy() {
     try {
       var busy = false;
@@ -709,8 +709,10 @@ export const S = {
   sendSafetyTimer: null,
   manualScrollMode: false,
   programmaticScroll: false,
-  lastProgrammaticScroll: 0,
   pendingModelReload: false,
+  workspaceInitPromises: new Map(),
+  workspaceInitResults: new Map(),
+  workspaceSwitchPromises: new Map(),
   agentInfoSeq: 0,
   toolsTab: "skill",
   toolsData: { skill: [], lsp: [], mcp: [] },

@@ -4,6 +4,11 @@
 > `src/` + `src-tauri/`，唯一交付目标；`website/` 只是营销官网落地页，不是桌面 UI）。
 > 本文档与 `desktop/internal/server` 作为**实验成果与参考留档**保留，不再接受新功能、兼容性修复或
 > 构建/发布变更；除非用户明确要求，不要改动 `desktop/`。依据见根 `AGENTS.md` 硬规则 7。
+>
+> **2026-11-26 后续变更**：源码已由用户决定迁入本仓库 `server/`（独立模块 `github.com/ily55421/adm/server`）
+> 并继续演进（Stage 8+：Swagger、托管 Node 运行时、附件清单、LLM 标题、bash 自动转后台等）；
+> 实现现状、取证与验证以 [adm-server-embedded-parity.md](adm-server-embedded-parity.md) 为准，本文仅作历史留档
+> （本文顶部记录的还原对象身份是换包前的旧二进制，勿再引用）。
 
 > 目标：把外部 sidecar `admAgent.exe`（57 MB Go 二进制）的后端服务能力**还原进桌面端进程**，
 > 客户端与服务端同进程（命名管道仍在，传输契约不变），不再依赖外部 exe。
@@ -50,7 +55,7 @@
 - **SSE** `pubsub.go`：事件总线 + 挂载/摘除；信封 `{type, payload:{type,payload}}`；
   30s 写超时；连接断开（ctx done / channel close）即摘除。事件类型：session / message /
   permission_request / permission_notification / agent_event / run_complete / config_changed / skills_event。
-- **Agent 循环** `agent.go`：最多 64 步；流式增量落库 + 广播；工具调用聚合（index 维度）；
+- **Agent 循环** `agent.go`：源码服务端单轮最多 1000 步；流式增量落库 + 广播；工具调用聚合（index 维度）；
   reasoning/text/tool_call/tool_result/finish part 形态与真实 ContentPart 一致；
   权限门控（bash deny-list + 写类工具权限请求，allow / allow_session / deny）；
   todos 工具回写会话并广播；run_complete 每轮精确一次（含 error / cancelled / empty_output / incomplete_todos）；

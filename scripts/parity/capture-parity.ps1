@@ -1,18 +1,22 @@
 param(
   [string]$Exe = "$PSScriptRoot\..\..\src-tauri\binaries\admAgent-x86_64-pc-windows-gnu.exe",
   [string]$Out = "$env:PI_SCRATCH_DIR\parity",
+  [string]$ServerRoot = '',
   [switch]$SkipOriginal,
   [switch]$SkipEmbedded
 )
 
-# 内嵌 server 与原版 EXE 的差分基座：
+# 内嵌 server（server/，由原 desktop/internal/server 迁入）与原版 EXE 的差分基座：
 #   1) 用隔离目录 + 独立 TCP 端口拉起原版 admAgent.exe
-#   2) 同一套场景分别打原版与 desktop/internal/server 的内嵌实现
+#   2) 同一套场景分别打原版与 server/ 的内嵌实现（用例在根包的 parity_test.go）
 #   3) 逐项比对 status / body（已归一化 uuid、时间戳、pid、工作区路径）
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
-$desktop = Join-Path $repo 'desktop'
+$serverRoot = if ($ServerRoot) { (Resolve-Path -LiteralPath $ServerRoot).Path } else { Join-Path $repo 'server' }
+if (-not (Test-Path -LiteralPath (Join-Path $serverRoot 'parity_test.go'))) {
+  throw "未找到 $serverRoot\parity_test.go，请用 -ServerRoot 指定服务端源码目录"
+}
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 function New-FreePort {
@@ -52,9 +56,9 @@ function Invoke-Capture([string]$label, [string]$baseUrl) {
   $env:PARITY_OUT = $Out
   $env:PARITY_WS = Join-Path $Out "ws-$label"
   if ($baseUrl) { $env:PARITY_BASEURL = $baseUrl } else { Remove-Item Env:PARITY_BASEURL -ErrorAction SilentlyContinue }
-  Push-Location $desktop
+  Push-Location $serverRoot
   try {
-    go test ./internal/server -run TestParityCapture -count=1 -v 2>&1 | Select-Object -Last 6 | ForEach-Object { "  $_" }
+    go test . -run TestParityCapture -count=1 -v 2>&1 | Select-Object -Last 6 | ForEach-Object { "  $_" }
   } finally { Pop-Location }
 }
 
@@ -65,11 +69,14 @@ if (-not $SkipOriginal) {
   Remove-Item -Recurse -Force $b -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $b, "$b\global", "$b\ws", "$b\data" | Out-Null
   Write-ParityConfig $b
-  $ol = $env:LOCALAPPDATA; $oh = $env:HOME; $og = $env:ADMAGENT_GLOBAL_DATA
+  $ol = $env:LOCALAPPDATA; $oh = $env:HOME; $og = $env:ADMAGENT_GLOBAL_DATA; $om = $env:ADMAGENT_DISABLE_METRICS
   $env:LOCALAPPDATA = $b; $env:HOME = $b; $env:ADMAGENT_GLOBAL_DATA = "$b\global"
+  # 隔离实例不外发遥测（原版的 PostHog 上报由 ADMAGENT_DISABLE_METRICS 关闭）
+  $env:ADMAGENT_DISABLE_METRICS = '1'
   # 与原版隔离目录保持同一叶子名（global），使 data_directory 在归一化后可比
   $proc = Start-Process -FilePath (Resolve-Path $Exe) -ArgumentList @('server','--host',"tcp://127.0.0.1:$port",'--cwd',"$b\ws",'--data-dir',"$b\global") -PassThru -WindowStyle Hidden
   $env:LOCALAPPDATA = $ol; $env:HOME = $oh; $env:ADMAGENT_GLOBAL_DATA = $og
+  if ($null -eq $om) { Remove-Item Env:ADMAGENT_DISABLE_METRICS -ErrorAction SilentlyContinue } else { $env:ADMAGENT_DISABLE_METRICS = $om }
   Write-Output "[parity] original pid=$($proc.Id) port=$port"
   try { Invoke-Capture 'original' "http://127.0.0.1:$port" }
   finally { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } }

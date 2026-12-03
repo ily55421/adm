@@ -56,7 +56,8 @@ var EXT_MIME = {
   "md": "text/markdown",
   "markdown": "text/markdown",
   "json": "application/json",
-  "csv": "text/csv",
+  "jsonl": "application/x-ndjson",
+  "ndjson": "application/x-ndjson",
   "xml": "text/xml",
   "yaml": "text/yaml",
   "yml": "text/yaml",
@@ -276,25 +277,30 @@ var IMAGE_EXT = { png: 1, jpg: 1, jpeg: 1, gif: 1, webp: 1, bmp: 1, svg: 1, avif
 
 // 粘贴文件路径 → 读内容加入待发送附件（文本/图片均支持；白名单校验同选择器）
 export async function addPastedPaths(paths) {
+  var seenPaths = new Set();
+  S.pendingFiles.forEach(function(file) {
+    var existingPath = file.path || (file.source && file.source.path);
+    if (existingPath) seenPaths.add(existingPath.replace(/\\/g, "/").toLowerCase());
+  });
   for (var i = 0; i < paths.length; i++) {
     var path = paths[i];
+    var pathKey = path.replace(/\\/g, "/").toLowerCase();
+    if (seenPaths.has(pathKey)) continue;
+    seenPaths.add(pathKey);
+    // 目录优先于扩展名，避免 logs.jsonl 等目录名被误当成附件。
+    var isDir = false;
+    try { isDir = !!(await invoke("is_directory", { path: path })); } catch (_) {}
+    if (isDir) {
+      insertPathText(path);
+      continue;
+    }
     var ext = (path.split(".").pop() || "").toLowerCase();
     var mime = EXT_MIME[ext];
-    // PDF：只登记（解析页数），发送时按批转图片
     if (ext === "pdf") {
       await addPdfPending(null, path);
       continue;
     }
-    // 先按扩展名拦截不支持格式，避免无谓读取（与选择器白名单一致）
     if (!(mime && isSupportedMime(mime)) && !IMAGE_EXT[ext]) {
-      // 目录：把路径作为文本插入输入框（复制文件夹后粘贴的常见场景），
-      // 方便直接告知模型文件所在目录；普通不支持的文件仍报错
-      var isDir = false;
-      try { isDir = !!(await invoke("is_directory", { path: path })); } catch (_) {}
-      if (isDir) {
-        insertPathText(path);
-        continue;
-      }
       showError(_t("该格式无法分析（工具仅支持文本与图片）: ") + path);
       continue;
     }
@@ -366,5 +372,5 @@ function isSupportedMime(mime) {
   if (!mime) return false;
   if (mime.indexOf("image/") === 0) return true;
   if (mime.indexOf("text/") === 0) return true;
-  return ["application/json", "application/xml", "application/yaml", "application/x-yaml", "application/javascript"].indexOf(mime) >= 0;
+  return ["application/json", "application/jsonl", "application/ndjson", "application/x-ndjson", "application/xml", "application/yaml", "application/x-yaml", "application/javascript"].indexOf(mime) >= 0;
 }

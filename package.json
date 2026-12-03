@@ -1,12 +1,12 @@
 {
   "name": "adm",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.8.5",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
     "typecheck": "tsc -p jsconfig.json",
-    "agent:push": "node scripts/push-agent-binaries.mjs",
+    "agent:build": "node scripts/build-agent-server.mjs",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "tauri:build:windows": "tauri build --target x86_64-pc-windows-msvc --bundles nsis",

@@ -9,9 +9,15 @@ import { log } from "./log.js";
 import { appendDecisionCard, appendDecisionResult, buildDecisionRawBlock, decisionFromPart, decisionReplayFromText, getActiveDecisionMode, hasDecisionSyntax, parseDecisionResult, stripDecisionControlText, stripDecisionRequestText } from "./decision_mode.js";
 import { collectRoundMetrics, formatRoundTime, formatRoundDuration } from "./round_metrics.js";
 
-// 工具卡状态后缀：结果出错时不再显示「已完成」——否则摘要写着完成、正文却是红色报错。
-function toolStatusSuffix(finished, failed) {
+// 读守卫拒绝表示必须重新读取后再试；不是实际执行失败。
+function isReadGuardRetry(result) {
+  var text = String(result || "");
+  return /old_string not found .*file content may have changed\. Read the file again and retry/i.test(text) ||
+    /write refused: existing file .* must be read in full and remain unchanged before whole-file replacement\. Use view with no offset\/limit, then retry\./i.test(text);
+}
+function toolStatusSuffix(finished, failed, retryable) {
   if (!finished) return _t(" (执行中)");
+  if (retryable) return _t(" (需重试)");
   return failed ? _t(" (失败)") : _t(" (已完成)");
 }
 
@@ -177,7 +183,7 @@ function partSig(part) {
   return (part.type || "?") + ":" +
     ((d.text || "").length + (d.thinking || "").length + (d.input || "").length +
      String(d.content || d.data || "").length + (d.output || "").length + (d.url || "").length) +
-     ":" + (d.finished === false ? "r" : "f") + (d.is_error ? "e" : "") +
+     ":" + (d.finished === false ? "r" : "f") + (d.is_error ? "e" : "") + (isReadGuardRetry(d.content || d.data) ? "retry" : "") +
      (d.finished_at ? ":" + d.finished_at : "") +
      ":" + (d.name || "") + (d.reason || "") + (d.exit_code !== undefined ? d.exit_code : "") + (d.path || "") +
      (decision ? ":" + decision : "");
@@ -214,6 +220,8 @@ function msgStructSig(msg, role, callResultMap) {
 export function renderMessages() {
   const area = document.getElementById("agent-msg-area");
   if (!area) return;
+  // Agent 切到后台时继续处理 SSE 状态，恢复显示后统一补绘；隐藏布局不能参与滚动计算。
+  if (area.closest("[hidden]")) { stopRoundMetricsTicker(); return; }
   // 拖拽选择期间不写 DOM（见 beginSelectGuard）；抬键后统一补渲染
   if (selectGuardActive) { selectGuardPending = true; return; }
   var perfT0 = performance.now();
@@ -357,6 +365,7 @@ function logRenderPerf(t0, msgCount) {
 // → 自动模式；离开底部 → 手动模式。
 export function onAreaScroll(scroller) {
   var area = /** @type {HTMLElement} */ (scroller.closest(".msg-area") || scroller);
+  if (area.closest("[hidden]")) return;
   if (S.programmaticScroll) { updateScrollBottomBtn(); return; }
   if (Date.now() - S.lastProgrammaticScroll < 100 && isFullyAtBottom(area)) {
     updateScrollBottomBtn(); return;
@@ -370,7 +379,7 @@ export function onAreaScroll(scroller) {
 // 用于「回到底部」圆球点击 + 自动跟随推流。返回本次扫描到的展开轮列表，
 // 供调用方（如 renderMessages）复用，避免同一流程内重复全量 query。
 export function scrollChatToBottom(area) {
-  if (!area) return null;
+  if (!area || area.closest("[hidden]")) return null;
   // 拖拽选择期间不程序化滚动：避免与浏览器原生选择自动滚动互抢（见 beginSelectGuard）
   if (selectGuardActive) return null;
   S.programmaticScroll = true;
@@ -460,7 +469,8 @@ function buildCallResultMap(items) {
 function buildToolResultSection(d) {
   var div = document.createElement("div");
   div.className = "msg-tool-result-content";
-  div.style.cssText = "padding:8px;font-family:monospace;font-size:11px;color:var(--c-text-2);white-space:pre-wrap;background:var(--c-bg-deep);border-radius:4px;margin-top:4px;max-height:300px;overflow-y:auto;" + (d.is_error ? "color:#ff6b6b;" : "");
+  var retryable = !!d.is_error && isReadGuardRetry(d.content || d.data);
+  div.style.cssText = "padding:8px;font-family:monospace;font-size:11px;color:var(--c-text-2);white-space:pre-wrap;background:var(--c-bg-deep);border-radius:4px;margin-top:4px;max-height:300px;overflow-y:auto;" + (retryable ? "color:#d29922;" : d.is_error ? "color:#ff6b6b;" : "");
   div.textContent = d.content || d.data || "";
   return div;
 }
@@ -1040,8 +1050,9 @@ function updateMessageNode(el, msg, callResultMap, allowDecision, decisionCardKe
         if (ts) {
           var rp = map[String(d.id)] || null;
           var failed = !!(rp && rp.data && rp.data.is_error);
-          ts.textContent = "🔧 " + (d.name || "tool") + toolStatusSuffix(d.finished !== false, failed);
-          if (failed) ts.style.color = "#ff6b6b";
+          var retryable = failed && isReadGuardRetry(rp.data.content || rp.data.data);
+          ts.textContent = "🔧 " + (d.name || "tool") + toolStatusSuffix(d.finished !== false, failed, retryable);
+          ts.style.color = retryable ? "#d29922" : failed ? "#ff6b6b" : "var(--c-text-3)";
         }
         // 输入区按 class 查找（后面可能还有合并的结果区，不能用 lastElementChild）
         var ti = pe.querySelector(":scope > .msg-tool-input");
@@ -1054,9 +1065,12 @@ function updateMessageNode(el, msg, callResultMap, allowDecision, decisionCardKe
         if (rp && rp.data) {
           var rTxt = rp.data.content || rp.data.data || "";
           if (!sec) {
-            pe.appendChild(buildToolResultSection(rp.data));
-          } else if (sec.textContent !== rTxt) {
-            sec.textContent = rTxt;
+            sec = buildToolResultSection(rp.data);
+            pe.appendChild(sec);
+          } else {
+            if (sec.textContent !== rTxt) sec.textContent = rTxt;
+            var retryColor = isReadGuardRetry(rp.data.content || rp.data.data);
+            sec.style.color = retryColor ? "#d29922" : rp.data.is_error ? "#ff6b6b" : "var(--c-text-2)";
           }
         } else if (sec) {
           sec.remove();
@@ -1065,8 +1079,9 @@ function updateMessageNode(el, msg, callResultMap, allowDecision, decisionCardKe
       case "tool_result":
         var rs = pe.firstElementChild; // summary
         if (rs) {
-          rs.textContent = (d.is_error ? "❌ " : "✅ ") + (d.name || "tool") + " " + _t("结果");
-          rs.style.color = d.is_error ? "#ff6b6b" : "#43a047";
+          var retryableResult = !!d.is_error && isReadGuardRetry(d.content || d.data);
+          rs.textContent = retryableResult ? "⚠ " + (d.name || "tool") + " " + _t("需重试") : (d.is_error ? "❌ " : "✅ ") + (d.name || "tool") + " " + _t("结果");
+          rs.style.color = retryableResult ? "#d29922" : d.is_error ? "#ff6b6b" : "#43a047";
         }
         var rc = pe.lastElementChild;
         if (rc && rc.tagName !== "SUMMARY") rc.textContent = d.content || d.data || "";
@@ -1242,10 +1257,9 @@ function buildPartElement(part, partIdx, role, msgKey, msgEl, thinkingOpen, resu
       var toolSummary = document.createElement("summary");
       var finished = partData.finished !== false;
       var failed = !!(resultPart && resultPart.data && resultPart.data.is_error);
-      toolSummary.textContent = "🔧 " + (partData.name || "tool") + toolStatusSuffix(finished, failed);
-      toolSummary.style.cssText = "cursor:pointer;font-size:12px;color:var(--c-text-3);";
-      // 结果已合并：出错时摘要标红提示，展开即见红色错误输出
-      if (failed) toolSummary.style.color = "#ff6b6b";
+      var retryable = failed && isReadGuardRetry(resultPart.data.content || resultPart.data.data);
+      toolSummary.textContent = "🔧 " + (partData.name || "tool") + toolStatusSuffix(finished, failed, retryable);
+      toolSummary.style.cssText = "cursor:pointer;font-size:12px;color:" + (retryable ? "#d29922" : failed ? "#ff6b6b" : "var(--c-text-3)") + ";";
       toolDetails.appendChild(toolSummary);
       var toolInput = document.createElement("div");
       toolInput.className = "msg-tool-input";
@@ -1268,8 +1282,9 @@ function buildPartElement(part, partIdx, role, msgKey, msgEl, thinkingOpen, resu
       resultDetails.setAttribute("data-key", partKey);
       var resultSummary = document.createElement("summary");
       var isError = partData.is_error;
-      resultSummary.textContent = (isError ? "❌ " : "✅ ") + (partData.name || "tool") + " " + _t("结果");
-      resultSummary.style.cssText = "cursor:pointer;font-size:12px;color:" + (isError ? "#ff6b6b" : "#43a047") + ";";
+      var retryableResult = !!isError && isReadGuardRetry(partData.content || partData.data);
+      resultSummary.textContent = retryableResult ? "⚠ " + (partData.name || "tool") + " " + _t("需重试") : (isError ? "❌ " : "✅ ") + (partData.name || "tool") + " " + _t("结果");
+      resultSummary.style.cssText = "cursor:pointer;font-size:12px;color:" + (retryableResult ? "#d29922" : isError ? "#ff6b6b" : "#43a047") + ";";
       resultDetails.appendChild(resultSummary);
       var resultContent = document.createElement("div");
       resultContent.style.cssText = "padding:8px;font-family:monospace;font-size:11px;color:var(--c-text-2);white-space:pre-wrap;background:var(--c-bg-deep);border-radius:4px;margin-top:4px;max-height:300px;overflow-y:auto;";

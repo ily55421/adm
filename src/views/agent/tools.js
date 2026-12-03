@@ -11,10 +11,11 @@ var managedLspCatalog = [];
 // ===== 工具列表 =====
 // 分别调用 /skills、/mcp/states、/lsps 三个端点，外加工作区详情获取 skill 状态快照
 // 结果按 tab（skill / lsp / mcp）分类缓存到 toolsData，再渲染当前 tab
-export async function loadTools() {
-  if (!S.serverInfo) return;
-  var wsId = S.serverInfo.workspace_id;
-  await ensureFixTargets();
+export async function loadTools(workspaceIdOverride) {
+	var wsId = workspaceIdOverride || (S.serverInfo && S.serverInfo.workspace_id);
+	if (!wsId) return;
+	await ensureFixTargets();
+	if (S.activeWsId !== wsId || !S.serverInfo || S.serverInfo.workspace_id !== wsId) return;
 
   // MCP/LSP 共用的 state 字符串 → 中文标签 + 颜色（显示时经 _t 翻译）
   var stateMap = {
@@ -34,6 +35,7 @@ export async function loadTools() {
     invoke("list_installed_skills"),
     invoke("list_mcp_servers"),
   ]);
+	if (S.activeWsId !== wsId || !S.serverInfo || S.serverInfo.workspace_id !== wsId) return;
 
   // Skill 状态快照 map: name → {state, error}（state: 0=正常 1=错误）
   var skillStates = {};
@@ -194,8 +196,9 @@ export async function loadTools() {
     }
   }
 
-  S.toolsData = { skill: skillTools, lsp: lspTools, mcp: mcpTools };
-  renderToolsList();
+	if (S.activeWsId !== wsId || !S.serverInfo || S.serverInfo.workspace_id !== wsId) return;
+	S.toolsData = { skill: skillTools, lsp: lspTools, mcp: mcpTools };
+	renderToolsList();
 }
 
 // 渲染当前 tab 的工具列表（名称 + 状态），空则显示占位

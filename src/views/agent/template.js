@@ -2140,9 +2140,14 @@ export const template = `
             <div class="checkbox-wrap">
               <input type="checkbox" id="settings-debug-logging">
               <span>${_t("记录调试日志")}</span>
-              <button type="button" class="browse-btn" id="settings-open-log-dir" style="margin-left:auto;">${_t("打开日志目录")}</button>
             </div>
-            <div class="param-desc">${_t("开启后在 app 数据目录写入 adm_api_debug.log（记录与 admAgent 的关键 API/事件交互，含你发送的消息正文，供排查对话中断）；关闭或重启软件会自动清空日志")}</div>
+            <div class="checkbox-wrap" style="gap:6px;flex-wrap:wrap;margin-top:6px;">
+              <button type="button" class="browse-btn" id="settings-open-log-dir">${_t("打开桌面日志目录")}</button>
+              <button type="button" class="browse-btn" id="settings-open-server-log">${_t("打开服务端日志")}</button>
+              <button type="button" class="browse-btn" id="settings-export-diagnostics">${_t("导出脱敏诊断包")}</button>
+              <button type="button" class="browse-btn" id="settings-clear-logs">${_t("清空所有日志")}</button>
+            </div>
+            <div class="param-desc">${_t("调试模式记录请求与事件元信息；消息正文不写入日志。关闭调试后仍保留 WARN/ERROR，日志跨重启追加，达到 20MB 自动轮转。")}</div>
           </div>
         </div>
         <div class="param-row">

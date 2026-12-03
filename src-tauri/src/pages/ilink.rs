@@ -1327,8 +1327,8 @@ async fn send_wx_text(rt: &Arc<IlinkRuntime>, wx_user: &str, text: &str) {
 
 // ===== section 7: 消息转换工具 =====
 
-/// 微信 Bot 流程调试日志：并入统一调试日志 adm_api_debug.log（不再单独写
-// ilink_flow_debug.log），行首 `ilink:` 前缀便于按类型过滤。开关复用 debug_logging。
+/// 微信 Bot 流程诊断只进入统一 JSONL 日志通道（不再单独写文件）。
+// component=`ilink` 用于过滤；开关复用 debug_logging。
 fn flow_log(_app: &tauri::AppHandle, stage: &str, detail: &str) {
     if !agent::is_debug_logging_enabled() {
         return;
