@@ -295,7 +295,11 @@ export function renderMessages() {
     if (el) delete existingRounds[round.roundKey];
     if (!el) el = buildRoundNode(round);
     applyRoundState(el, round, roundIdx === rounds.length - 1);
-    var decisionRequest = roundHasDecisionRequest(round);
+    var roundRef = /** @type {any} */ (el);
+    var previous = roundRef._admRoundState;
+    var context = S.activeWsId + ":" + S.currentConvId + ":" + getActiveDecisionMode();
+    var unchanged = previous && previous.context === context && previous.providers === S.providers && previous.serverProviders === S.serverProviders && sameRoundItems(previous.items, round.items);
+    var decisionRequest = unchanged ? previous.allowDecision : roundHasDecisionRequest(round);
     // 决策结果轮：只保留本轮最后一张结果卡片。
     // 本轮仍在跑（尚无结果）时用哨兵值提前隐藏全部过程输出，否则会先闪一段正文/工具过程
     // 再被卡片替换；跑完仍未产出有效结果时回落为 null，照常展示全部内容便于排查。
@@ -306,13 +310,12 @@ export function renderMessages() {
       decisionCardKey = lastCardKey || (roundRunning ? DECISION_PENDING_KEY : null);
     }
     var body = getRoundBody(el);
-    var roundRef = /** @type {any} */ (el);
-    roundRef._admRoundState = { items: round.items, allowDecision: decisionRequest, decisionCardKey: decisionCardKey };
+    roundRef._admRoundState = { items: round.items, allowDecision: decisionRequest, decisionCardKey: decisionCardKey, context: context, providers: S.providers, serverProviders: S.serverProviders };
     if (el.classList.contains("msg-round-collapsed")) {
       if (roundRef._admRoundHydrated) body.replaceChildren();
       roundRef._admRoundHydrated = false;
     } else {
-      alignMessagesInContainer(body, round.items, decisionRequest, decisionCardKey);
+      if (!unchanged || !roundRef._admRoundHydrated || previous.decisionCardKey !== decisionCardKey) alignMessagesInContainer(body, round.items, decisionRequest, decisionCardKey);
       roundRef._admRoundHydrated = true;
     }
     var expected = area.children[pos];
@@ -760,15 +763,26 @@ function tickRoundMetrics() {
     if (!roundMetricsTimer) roundMetricsTimer = setTimeout(tickRoundMetrics, 1000);
   } else stopRoundMetricsTicker();
 }
+// Store 按新对象替换消息；只比较对象身份，覆盖等长替换和历史重新载入。
+function sameRoundItems(previous, items) {
+  return !!previous && previous.length === items.length && items.every(function(item, i) { return item === previous[i]; });
+}
 function updateRoundMetrics(el, round, isLastRound) {
+  var ref = /** @type {any} */ (el);
+  var running = isLastRound && !!(S.activeRun || S.queuedRun);
+  var queued = isLastRound && !!S.queuedRun;
+  var cached = ref._admMetricsCache;
+  if (!running && cached && !cached.running && cached.queued === queued && sameRoundItems(cached.items, round.items)) {
+    if (isLastRound) { updatePinnedMetrics(cached.metrics); stopRoundMetricsTicker(); }
+    return;
+  }
   var footer = el.querySelector(":scope > .msg-round-stats");
   if (!footer) {
     if (isLastRound) { updatePinnedMetrics(null); stopRoundMetricsTicker(); }
     return;
   }
-  var running = isLastRound && !!(S.activeRun || S.queuedRun);
-  var queued = isLastRound && !!S.queuedRun;
   var metrics = collectRoundMetrics(round.items, running);
+  ref._admMetricsCache = { items: round.items, metrics: metrics, running: running, queued: queued };
   footer.classList.toggle("msg-round-stats-running", running);
   updateMetricDisplay(footer, metrics, running, queued);
   if (isLastRound) {
@@ -837,11 +851,10 @@ function applyRoundState(el, round, isLastRound) {
   var ref = /** @type {any} */ (el);
   var open = (ref._admRoundOpen !== undefined) ? ref._admRoundOpen : (round.roundKey === lastOpenRoundKey);
   el.classList.toggle("msg-round-collapsed", !open);
-  var header = el.querySelector(":scope > .msg-round-header");
-  var titleEl = header ? header.querySelector(".msg-round-title") : null;
-  if (titleEl) {
-    var t = roundTitleText(round);
-    if (titleEl.textContent !== t) titleEl.textContent = t;
+  if (ref._admTitleMessage !== round.firstUserMsg) {
+    var titleEl = el.querySelector(".msg-round-title");
+    if (titleEl) titleEl.textContent = roundTitleText(round);
+    ref._admTitleMessage = round.firstUserMsg;
   }
   // 撤销按钮的可用性随运行态变化（本会话/同工作区其它会话运行中 → 禁用），
   // 每次渲染都重算，避免按钮沿用上一个会话或上一轮的状态

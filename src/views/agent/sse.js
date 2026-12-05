@@ -516,6 +516,11 @@ function onRunCompleteSSEEvent(ev, ctx) {
     // empty_output 分支上面已置 error 态（模型未产生有效输出），此处不得覆盖
     setReadyIfIdle();
   }
+  if (actualData.persist_error) {
+    showNotice(_t("本轮回复未完整保存，当前内容已保留在界面中。请先复制重要内容；重新打开会话可能丢失未保存部分。"), "warn", true);
+  } else if (actualData.persist_degraded) {
+    showNotice(_t("生成期间曾连续保存失败，最终回复已保存。"), "warn", true);
+  }
   // 正常结束但任务清单仍有未完成项：模型把「做完了」写进正文却没回写 todos，
   // 面板会一直停在 0/N（服务端用完未完成 nudge 预算后结束本轮）。
   // 这里明确提示，避免终稿与清单互相矛盾。清单是会话累积的，旧清单未清掉时
@@ -529,7 +534,8 @@ function onRunCompleteSSEEvent(ev, ctx) {
   maybeReloadPendingModel();
   // 运行完成后刷新会话列表和消息
   loadConversations();
-  if (S.currentConvId) {
+  // 最终落库失败时保留内存快照，避免旧数据库记录覆盖刚收到的回复。
+  if (S.currentConvId && !actualData.persist_error) {
     var completedStats = ctx.prevRunStats;
     var completedDecisionSession = sid || (completedStats && completedStats.sessionId) || "";
     var completedDecisionMode = completedStats && completedStats.sessionId === completedDecisionSession ? completedStats.decisionMode : null;

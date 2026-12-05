@@ -210,8 +210,12 @@ export function updateSendButton() {
   var isCurrentQueued = !!(S.queuedRun && S.queuedRun.sessionId === S.currentConvId);
   var icon = btn.querySelector(":scope > svg");
   if (icon) {
-    if (!icon.dataset.sendShape) icon.dataset.sendShape = icon.innerHTML;
-    var shape = isCurrentQueued ? '<rect x="6" y="6" width="12" height="12" rx="2"/>' : icon.dataset.sendShape;
+    var savedShape = icon.getAttribute("data-send-shape");
+    if (!savedShape) {
+      savedShape = icon.innerHTML;
+      icon.setAttribute("data-send-shape", savedShape);
+    }
+    var shape = isCurrentQueued ? '<rect x="6" y="6" width="12" height="12" rx="2"/>' : savedShape;
     if (icon.innerHTML !== shape) icon.innerHTML = shape;
   }
   if (isCurrentQueued) {

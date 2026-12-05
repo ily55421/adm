@@ -311,18 +311,21 @@ class Store {
     if (wsId === this.activeWsId) this.bindToS();
   }
 
-  // 服务端消息覆盖 + 保留折叠插入的待落库气泡（_fold）与本地错误气泡（_error）：
-  // 折叠插入的消息在服务端下一步边界才会创建，切会话/切页面/刷新时若直接覆盖
-  // 会被抹掉；错误气泡为本地常驻提示（不落库、不进 LLM 上下文），同样需要跨
-  // refreshMessages 保留。这里把本地仍在等待落库、且属于 convId 会话的气泡按
-  // 内容去重后合并追加到末尾。仅保留 _fold/_error（不复活普通发送/排队发送的
-  // _temp 临时气泡），且限定会话归属（防止把上一会话的待插入气泡串进当前会话列表）
+  // 数据库刷新保留同会话的待插入气泡、本地错误气泡，以及保存失败的最终快照。
+  // _persistError 按消息 ID 优先于旧 checkpoint；其它临时气泡仍只保留 _fold/_error。
+  // 会话归属检查避免把上一会话的本地状态带入当前消息列表。
   setMessagesKeepPending(wsId, serverMsgs, convId) {
     var ws = this.workspaces.get(wsId);
     if (!ws) return;
     var merged = (serverMsgs || []).slice();
     var pendingLocal = [];
     ws.messages.forEach(function(m) {
+      if (m._persistError && (!convId || m.session_id === convId)) {
+        var savedIndex = merged.findIndex(function(sm) { return sm.id === m.id; });
+        if (savedIndex >= 0) merged[savedIndex] = m;
+        else merged.push(m);
+        return;
+      }
       if (!m._temp) return;
       if (m._error) {
         // 本地错误气泡：服务端不会有同名消息，直接保留（_error 气泡已带唯一 id）
@@ -674,7 +677,17 @@ class Store {
         }
         // 只注销该会话的运行：同工作区其它会话的并行运行不受影响（见文件头运行登记说明）。
         // 传 run_id 以便识别「迟到的旧运行完成事件」，避免误清该会话的新一轮运行
-        return this.completeRun(wsId, rcSession, actualData.run_id || "");
+        var completed = this.completeRun(wsId, rcSession, actualData.run_id || "");
+        if (!completed.ignored && actualData.persist_error) {
+          var completedWs = this.workspaces.get(wsId);
+          var unsaved = completedWs && completedWs.messages.find(function(m) {
+            return m.id === actualData.message_id && m.session_id === rcSession;
+          });
+          if (unsaved) {
+            this.updateMessage(wsId, Object.assign({}, unsaved, { _persistError: true }));
+          }
+        }
+        return completed;
     }
   }
 }
