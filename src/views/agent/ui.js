@@ -200,22 +200,30 @@ export function showCopyPasteMenu(e, targetInput) {
 export function updateSendButton() {
   var btn = document.getElementById("agent-send-btn");
   if (!btn) return;
+  var label = btn.querySelector(":scope > span");
+  if (!label) { label = document.createElement("span"); btn.replaceChildren(label); }
   // 按钮语义按会话归属：
   // - 当前会话「排队中」→ 显示「取消排队」（清除已入队、尚未开始的消息）
   // - 当前会话「运行中」→ 恢复为「发送」（发送=折叠插入当前轮），停止走独立「停止」按钮
   // - 其它情况 → 正常「发送」（工作区忙碌时服务端排队等待）
   var isCurrentRun = S.isSending && S.activeRun && S.activeRun.sessionId === S.currentConvId;
   var isCurrentQueued = !!(S.queuedRun && S.queuedRun.sessionId === S.currentConvId);
+  var icon = btn.querySelector(":scope > svg");
+  if (icon) {
+    if (!icon.dataset.sendShape) icon.dataset.sendShape = icon.innerHTML;
+    var shape = isCurrentQueued ? '<rect x="6" y="6" width="12" height="12" rx="2"/>' : icon.dataset.sendShape;
+    if (icon.innerHTML !== shape) icon.innerHTML = shape;
+  }
   if (isCurrentQueued) {
-    btn.textContent = _t("⏹ 取消排队");
+    label.textContent = _t("取消排队");
     btn.classList.add("cancel");
     btn.title = _t("取消当前会话已排队、尚未开始的消息");
   } else if (isCurrentRun) {
-    btn.textContent = _t("📤 发送");
+    label.textContent = _t("发送");
     btn.classList.remove("cancel");
     btn.title = _t("当前会话正在运行：发送的消息将插入当前对话继续处理（可用独立停止按钮中断运行）");
   } else {
-    btn.textContent = _t("📤 发送");
+    label.textContent = _t("发送");
     btn.classList.remove("cancel");
     // 当前会话空闲但同工作区其它会话在跑：按「同目录多会话并行」开关给出不同提示
     var others = (S.runs || []).filter(function(r) { return r.sessionId !== S.currentConvId && !r.queued; }).length;
@@ -232,6 +240,7 @@ export function updateSendButton() {
     var indicator = document.getElementById("agent-working-indicator");
     if (indicator) indicator.remove();
   }
+  btn.setAttribute("aria-label", label.textContent);
   // 独立「停止」按钮：仅当前会话正在运行时显示，用于中断运行（不折叠、不排队）
   var stopBtn = document.getElementById("agent-stop-btn");
   if (stopBtn) stopBtn.style.display = isCurrentRun ? "" : "none";
@@ -323,6 +332,13 @@ export function updateStatusBar(state, workdir, tokens) {
   var headerStatus = document.getElementById("agent-header-status");
   if (headerStatus) {
     headerStatus.className = "chat-header-status " + (state === "busy" ? "busy" : state === "error" ? "error" : "");
+    var headerText = document.getElementById("agent-header-state-text");
+    if (headerText) headerText.textContent = state === "busy" ? _t("运行中") : state === "error" ? _t("错误") : _t("就绪");
+  }
+  var headerWorkspace = document.getElementById("agent-header-workspace");
+  if (headerWorkspace && workdir != null) {
+    headerWorkspace.textContent = workdir || _t("默认工作区");
+    headerWorkspace.title = workdir || "";
   }
 }
 
@@ -351,7 +367,7 @@ export function hideInitProgress() {
   // 已被 renderMessages / renderConversationList / renderToolsList 重绘，骨架不存在）
   var msgArea = document.getElementById("agent-msg-area");
   if (msgArea && msgArea.querySelector(".agent-loading")) {
-    msgArea.innerHTML = '<div class="empty-state"><span class="empty-state-icon">🤖</span><span class="empty-state-text">' + _t("开始一个新的对话") + '</span></div>';
+    msgArea.innerHTML = '<div class="empty-state"><span class="empty-state-icon" aria-hidden="true">A</span><span class="empty-state-text">' + _t("从一个想法开始") + '</span><p class="agent-empty-description">' + _t("选择工作区，描述任务。ADMX 会在这里显示回复、思考过程与工具执行记录。") + '</p></div>';
   }
   var convList = document.getElementById("agent-ws-tree");
   if (convList && convList.querySelector(".skeleton-conv-item")) {

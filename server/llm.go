@@ -83,10 +83,11 @@ type StreamDelta struct {
 	ToolName     string
 	ToolArgs     string
 	FinishReason string
-	// Usage（末块，可能为空）
-	PromptTokens     int64
-	CompletionTokens int64
-	HasUsage         bool
+	// Usage（供应商快照，可能为空）
+	PromptTokens       int64
+	CompletionTokens   int64
+	CachedPromptTokens *int64 // nil 表示缺失或无效；指向 0 表示供应商明确返回 0
+	HasUsage           bool
 }
 
 // chatRequest 是 /chat/completions 请求体。
@@ -127,8 +128,12 @@ type chatChunk struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
+		PromptTokens         *int64 `json:"prompt_tokens"`
+		CompletionTokens     *int64 `json:"completion_tokens"`
+		PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
+		PromptTokensDetails  *struct {
+			CachedTokens *int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -314,6 +319,22 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 					if chunk.Error != nil && chunk.Error.Message != "" {
 						return promptTok, completionTok, fmt.Errorf("LLM error: %s", chunk.Error.Message)
 					}
+					usage := StreamDelta{}
+					if u := chunk.Usage; u != nil && u.PromptTokens != nil && u.CompletionTokens != nil && *u.PromptTokens >= 0 && *u.CompletionTokens >= 0 {
+						usage.HasUsage = true
+						usage.PromptTokens = *u.PromptTokens
+						usage.CompletionTokens = *u.CompletionTokens
+						cached := u.PromptCacheHitTokens
+						if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
+							cached = u.PromptTokensDetails.CachedTokens
+						}
+						if cached != nil && *cached >= 0 && *cached <= usage.PromptTokens {
+							usage.CachedPromptTokens = cached
+						}
+						// 供应商给出的是完整快照；后续有效 usage 覆盖先前值。
+						promptTok = usage.PromptTokens
+						completionTok = usage.CompletionTokens
+					}
 					for _, ch := range chunk.Choices {
 						d := StreamDelta{
 							Reasoning:    ch.Delta.ReasoningContent,
@@ -323,13 +344,6 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 							d.Reasoning = ch.Delta.Reasoning
 						}
 						d.Content = ch.Delta.Content
-						if chunk.Usage != nil {
-							d.HasUsage = true
-							d.PromptTokens = chunk.Usage.PromptTokens
-							d.CompletionTokens = chunk.Usage.CompletionTokens
-							promptTok = chunk.Usage.PromptTokens
-							completionTok = chunk.Usage.CompletionTokens
-						}
 						if len(ch.Delta.ToolCalls) == 0 {
 							if err := fn(d); err != nil {
 								return promptTok, completionTok, err
@@ -345,13 +359,16 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 							td := StreamDelta{ToolIndex: tc.Index, ToolID: tc.ID, ToolName: tc.Function.Name, ToolArgs: tc.Function.Arguments}
 							if i == len(ch.Delta.ToolCalls)-1 {
 								td.FinishReason = d.FinishReason
-								td.HasUsage = d.HasUsage
-								td.PromptTokens = d.PromptTokens
-								td.CompletionTokens = d.CompletionTokens
 							}
 							if err := fn(td); err != nil {
 								return promptTok, completionTok, err
 							}
+						}
+					}
+					// 每块只发送一次 usage，也覆盖 choices 为空的末块。
+					if usage.HasUsage {
+						if err := fn(usage); err != nil {
+							return promptTok, completionTok, err
 						}
 					}
 				}

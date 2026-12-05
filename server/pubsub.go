@@ -76,21 +76,21 @@ func (b *Broker) CloseAll() {
 
 // Publish 广播一个事件（送达所有挂载客户端；无订阅者时丢弃）。
 func (b *Broker) Publish(evType, innerType string, payload any) {
-	env := Envelope{Type: evType, Payload: Payload{Type: innerType, Payload: payload}}
+	// 入队前冻结资源，调用方返回后可继续修改原消息的 slice/map。
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	env := Envelope{Type: evType, Payload: Payload{Type: innerType, Payload: json.RawMessage(raw)}}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, ch := range b.subs {
+	for id, ch := range b.subs {
 		select {
 		case ch <- env:
 		default:
-			// 慢消费者：丢最旧保最新会破坏顺序契约，这里选择阻塞丢弃该订阅
-			// （真实实现为保证投递语义同样不容忍静默丢失；SSE 写出侧有 30s 超时兜底）
-			go func(ch chan Envelope) {
-				select {
-				case ch <- env:
-				case <-time.After(sseWriteTimeout):
-				}
-			}(ch)
+			// 队列已满时关闭订阅；消费者读完有序前缀后收到 EOF 并重连拉快照。
+			delete(b.subs, id)
+			close(ch)
 		}
 	}
 }

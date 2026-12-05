@@ -210,6 +210,10 @@ class Store {
     });
     if (activeChanged) this.bindToS();
   }
+  // 消息渲染前同步发布，保证 created/updated 同帧时读取到最后一份增量。
+  flushMessageSnapshots() {
+    this._flushMessageSnapshots();
+  }
   getActiveWs() {
     return this.workspaces.get(this.activeWsId);
   }

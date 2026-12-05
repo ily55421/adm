@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -119,19 +120,22 @@ func serverErrorMessage(status int, body []byte) string {
 	return fmt.Sprintf("Agent 服务返回 HTTP %d: %s", status, text)
 }
 
-// subscribeWorkspaceEvents 订阅工作区 SSE，把每条事件回调给 emit。
-// 该函数阻塞到流结束或 ctx 取消；调用方通常放在 goroutine 里。
-func subscribeWorkspaceEvents(ctx context.Context, workspaceID, clientID string, emit func(payload []byte), onError func(error)) error {
-	conn, err := dialAgentPipe(ctx)
+// subscribeWorkspaceEvents 订阅工作区 SSE，收到 HTTP 200 后调用 onReady。
+// 该函数阻塞到流结束或 ctx 取消；流错误统一由调用方上报。
+func subscribeWorkspaceEvents(ctx context.Context, workspaceID, clientID string, emit func(payload []byte), onReady func()) error {
+	return subscribeWorkspaceEventsWithDial(ctx, workspaceID, clientID, emit, onReady, dialAgentPipe)
+}
+
+// subscribeWorkspaceEventsWithDial 允许测试使用本地 HTTP 服务验证完整订阅链路。
+func subscribeWorkspaceEventsWithDial(ctx context.Context, workspaceID, clientID string, emit func(payload []byte), onReady func(), dial func(context.Context) (net.Conn, error)) error {
+	conn, err := dial(ctx)
 	if err != nil {
 		return fmt.Errorf("连接本地 Agent 服务失败: %w", err)
 	}
 	defer conn.Close()
-	// SSE 是长连接：不设读超时，由 ctx 取消或连接关闭结束。
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
+	// 取消必须同时中断握手和读流；正常断流时移除回调，避免遗留等待 goroutine。
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 
 	path := fmt.Sprintf("/v1/workspaces/%s/events?client_id=%s", workspaceID, clientID)
 	var request bytes.Buffer
@@ -150,9 +154,17 @@ func subscribeWorkspaceEvents(ctx context.Context, workspaceID, clientID string,
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		// 拒绝响应可能不结束正文，先断开连接，避免 Close 排空正文时阻塞错误返回。
+		_ = conn.Close()
 		return fmt.Errorf("订阅事件流被拒绝: HTTP %d", response.StatusCode)
 	}
-	return readSSEStream(ctx, bufio.NewReaderSize(response.Body, 64*1024), emit, onError)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if onReady != nil {
+		onReady()
+	}
+	return readSSEStream(ctx, response.Body, emit, nil)
 }
 
 // readSSEStream 解析已解码的 SSE 字节流：只取 data: 行，忽略 ": ping" 心跳与
@@ -162,13 +174,16 @@ func subscribeWorkspaceEvents(ctx context.Context, workspaceID, clientID string,
 func readSSEStream(ctx context.Context, body io.Reader, emit func(payload []byte), onError func(error)) error {
 	reader := bufio.NewReaderSize(body, 64*1024)
 	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, io.EOF) {
+				err = fmt.Errorf("Agent 事件流已关闭: %w", err)
 			}
 			if onError != nil {
 				onError(err)

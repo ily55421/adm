@@ -1,5 +1,32 @@
 // Agent 视图模板（含 <style>，选择器统一 .agent-/agent- 前缀 + .agent-root 容器）
 import { t as _t } from "../../i18n.js";
+import { redesignStyles } from "./redesign_styles.js";
+
+/** 装饰性线条图标，按钮名称仍由原有文案及 aria-label 提供。 @param {string} content */
+function agentIcon(content) {
+  return '<svg class="agent-ui-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + content + '</svg>';
+}
+const agentIcons = {
+  plus: agentIcon('<path d="M12 5v14M5 12h14"/>'),
+  grid: agentIcon('<rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/>'),
+  settings: agentIcon('<path d="M4 7h7m6 0h3M4 17h3m6 0h7"/><circle cx="14" cy="7" r="3"/><circle cx="10" cy="17" r="3"/>'),
+  outline: agentIcon('<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>'),
+  close: agentIcon('<path d="m6 6 12 12M6 18 18 6"/>'),
+  down: agentIcon('<path d="M12 4v16m-6-6 6 6 6-6"/>'),
+  chevron: agentIcon('<path d="m7 10 5 5 5-5"/>'),
+  spark: agentIcon('<path d="m12 3 2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>'),
+  reasoning: agentIcon('<path d="M12 4a4 4 0 0 0-7-1 4 4 0 0 0-2 6 4 4 0 0 0 0 6 4 4 0 0 0 2 6 4 4 0 0 0 7-1m0-16a4 4 0 0 1 7-1 4 4 0 0 1 2 6 4 4 0 0 1 0 6 4 4 0 0 1-2 6 4 4 0 0 1-7-1V4zM8 8a4 4 0 0 1-3 3m11-3a4 4 0 0 0 3 3M7 16h2m6 0h2" transform="translate(1 1) scale(.9)"/>'),
+  decision: agentIcon('<path d="m12 3 9 9-9 9-9-9zM8 12h8m-4-4v8"/>'),
+  skill: agentIcon('<path d="M9 4H5a1 1 0 0 0-1 1v4a3 3 0 1 1 0 6v4a1 1 0 0 0 1 1h4a3 3 0 1 1 6 0h4a1 1 0 0 0 1-1v-4a3 3 0 1 1 0-6V5a1 1 0 0 0-1-1h-4a3 3 0 1 0-6 0z"/>'),
+  more: agentIcon('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
+  compact: agentIcon('<path d="M4 3h16M4 21h16M7 8l5 4 5-4M7 16l5-4 5 4M12 3v9m0 0v9"/>'),
+  memory: agentIcon('<path d="M12 5c-3-2-6-2-9-1v15c3-1 6-1 9 1m0-15c3-2 6-2 9-1v15c-3-1-6-1-9 1V5zM6 8h3m6 0h3M6 12h3m6 0h3"/>'),
+  chat: agentIcon('<path d="M21 11.5a8.5 8.5 0 0 1-12.7 7.4L3 21l1.5-5A8.5 8.5 0 1 1 21 11.5zM8 11h8"/>'),
+  attach: agentIcon('<path d="m8.5 12.8 6.4-6.4a3.2 3.2 0 0 1 4.5 4.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.1-8.1"/>'),
+  send: agentIcon('<path d="m21 3-7.2 18-3.1-7.7L3 10.2 21 3zM10.7 13.3 15 9"/>'),
+  stop: agentIcon('<rect x="6" y="6" width="12" height="12" rx="2"/>'),
+  checklist: agentIcon('<path d="m3 7 2 2 3-3m-5 11 2 2 3-3M12 8h9M12 18h9"/>'),
+};
 export const template = `
 <style>
   /* 全局 reset（*）由 index.html 壳层统一提供，视图内不重复定义；选择器统一 agent- 前缀 */
@@ -573,6 +600,13 @@ export const template = `
   .agent-root .msg-round-metric[data-metric="duration"] .msg-round-metric-value { color: var(--c-text-hi); }
   .agent-root .msg-round-stats-running [data-metric="end"] .msg-round-metric-value { color: var(--c-accent); }
   .agent-root .msg-round-collapsed .msg-round-stats { padding-top: 9px; padding-bottom: 10px; }
+  .agent-root .msg-round-stats { flex-direction: column; align-items: stretch; }
+  .agent-root .msg-round-performance, .agent-root .msg-round-record { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; }
+  .agent-root .msg-round-performance { font-size: 12px; }
+  .agent-root .msg-round-performance .msg-round-metric-value { color: var(--c-text-hi); }
+  .agent-root .msg-round-record { font-size: 10px; }
+  .agent-root .msg-round-performance [data-metric="ttft"] .msg-round-metric-value,
+  .agent-root .msg-round-performance [data-metric="speed"] .msg-round-metric-value { color: var(--c-accent); }
   .agent-root .msg.assistant > .msg-reasoning { margin-bottom: 8px; }
   .agent-root .msg.assistant > .msg-reasoning:last-child { margin-bottom: 0; }
 
@@ -1906,28 +1940,24 @@ export const template = `
     flex-wrap: wrap;
   }
 
-  @media (max-width: 1150px) {
-    .agent-root .agent-sidebar { width: 248px; }
-    .agent-root .msg-area { padding: 14px 16px; }
-    .agent-root .input-area { margin: 0 16px 12px; }
-    .agent-root .msg-round { margin-right: 20px; }
-    .agent-root .toolbar-compact-btn .compact-text { display: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .agent-root *, .agent-root *::before, .agent-root *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
-  }
+  ${redesignStyles}
 </style>
 
 <div class="agent-root">
   <div class="agent-body">
     <!-- 左侧导航栏：工作目录支持右键打开 -->
-    <div class="agent-sidebar">
+    <aside class="agent-sidebar" id="agent-sidebar" aria-label="${_t("工作区与会话")}">
+      <div class="agent-brand"><span class="agent-brand-mark" aria-hidden="true">A</span><span class="agent-brand-name">ADMX</span><span class="agent-brand-caption">AGENT</span></div>
+      <button class="agent-new-session-btn" id="agent-new-session" type="button">
+        ${agentIcons.plus}
+        <span>${_t("新建会话")}</span>
+      </button>
       <!-- ① session-block: 新建会话 + 会话列表 (内部滚动) -->
       <div class="session-block">
         <div class="ws-tree-header">
           <span class="ws-tree-title">${_t("工作区")}</span>
           <span class="ws-tree-count" id="agent-ws-count">0</span>
-          <button class="ws-tree-add-btn" id="agent-ws-add" title="${_t("添加工作目录")}">＋</button>
+          <button class="ws-tree-add-btn" id="agent-ws-add" title="${_t("添加工作目录")}" aria-label="${_t("添加工作目录")}" type="button">${agentIcons.plus}</button>
         </div>
         <!-- 工作区树（首次进入的骨架屏由 renderWorkspaceTree 清空重绘） -->
         <div class="ws-tree" id="agent-ws-tree">
@@ -1937,50 +1967,55 @@ export const template = `
         </div>
       </div>
 
-      <!-- ② tools-block: Skills/MCP/LSP (固定高度, 内部滚动, tab 切换) -->
-      <div class="tools-section" id="agent-tools-section">
-        <div class="tools-header">
-          <span>${_t("工具")}</span>
-          <span class="tools-header-right">
-            <span class="tools-count" id="agent-tools-count">0</span>
-            <button class="tools-add-btn" id="agent-mcp-add-btn" title="${_t("添加 MCP")}">＋ ${_t("添加 MCP")}</button>
-          </span>
-        </div>
-        <div class="tools-tabs" id="agent-tools-tabs">
-          <span class="tools-tab active" data-tab="skill">Skill</span>
-          <span class="tools-tab" data-tab="lsp">LSP</span>
-          <span class="tools-tab" data-tab="mcp">MCP</span>
-          <span class="tools-tab" data-tab="session">${_t("会话")}</span>
-        </div>
-        <div class="tools-list" id="agent-tools-list">
-          <!-- 首次进入时的骨架屏（init() 完成由 renderToolsList 清空重绘） -->
-          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
-          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
-          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
-        </div>
-        <label class="tools-autofix" id="agent-lsp-autofix-row">
-          <input type="checkbox" id="agent-lsp-autofix">
-          <span>${_t("启动失败时自动安装修复")}</span>
-        </label>
-        <div class="tools-list" id="agent-session-tools" style="display:none; overflow-y:auto;"></div>
-      </div>
 
       <!-- ③ 底部: 设置 (不滚动) -->
       <div class="sidebar-footer">
-        <button class="settings-btn-sidebar" id="agent-settings-btn">
-          <span>⚙</span>
-          <span>${_t("设置")}</span>
+        <button class="settings-btn-sidebar" type="button" data-agent-tools-toggle aria-controls="agent-tools-section" aria-expanded="false">${agentIcons.grid}<span>${_t("工具与扩展")}</span></button>
+        <button class="settings-btn-sidebar" id="agent-settings-btn" type="button">
+          ${agentIcons.settings}
+          <span>${_t("Agent 设置")}</span>
         </button>
       </div>
-    </div>
+    </aside>
 
     <!-- 右侧对话工作区 -->
     <div class="agent-main">
       <!-- 会话标题栏 (状态 · 操作) -->
-      <div class="chat-header">
-        <span class="chat-header-status" id="agent-header-status"></span>
-        <span class="chat-header-title" id="agent-conv-title">${_t("选择或创建一个会话")}</span>
-      </div>
+      <header class="chat-header">
+        <button class="agent-icon-btn" id="agent-sidebar-toggle" type="button" aria-label="${_t("收起侧栏")}" title="${_t("收起侧栏")}" aria-controls="agent-sidebar" aria-expanded="true"><svg class="agent-ui-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+        <div class="agent-header-context">
+          <span class="agent-header-workspace" id="agent-header-workspace">${_t("工作区")}</span>
+          <span class="chat-header-title" id="agent-conv-title">${_t("选择或创建一个会话")}</span>
+        </div>
+        <div class="agent-header-actions">
+          <span class="agent-header-state" role="status"><span class="chat-header-status" id="agent-header-status"></span><span id="agent-header-state-text">${_t("就绪")}</span></span>
+          <button class="agent-header-btn" id="agent-tools-toggle" type="button" data-agent-tools-toggle aria-controls="agent-tools-section" aria-expanded="false" aria-label="${_t("工具与扩展")}" title="${_t("工具与扩展")}">${agentIcons.grid}<span class="agent-header-btn-label">${_t("工具与扩展")}</span></button>
+          <button class="agent-outline-fab" id="agent-outline-fab" type="button" title="${_t("对话记录导航")}" aria-label="${_t("对话记录导航")}">${agentIcons.outline}<span class="agent-outline-label">${_t("大纲")}</span><span class="outline-fab-badge" id="agent-outline-fab-badge" style="display:none;"></span></button>
+        </div>
+      </header>
+
+      <section class="tools-section" id="agent-tools-section" aria-label="${_t("工具与扩展")}" hidden>
+        <div class="tools-header">
+          <span>${_t("工具与扩展")}</span>
+          <span class="tools-header-right">
+            <span class="tools-count" id="agent-tools-count">0</span>
+            <button class="tools-add-btn" id="agent-mcp-add-btn" title="${_t("添加 MCP")}">＋ ${_t("添加 MCP")}</button>
+            <button class="agent-icon-btn" id="agent-tools-close" type="button" aria-label="${_t("关闭工具面板")}">${agentIcons.close}</button>
+          </span>
+        </div>
+        <div class="tools-tabs" id="agent-tools-tabs">
+          <button class="tools-tab active" type="button" data-tab="skill">Skill</button>
+          <button class="tools-tab" type="button" data-tab="lsp">LSP</button>
+          <button class="tools-tab" type="button" data-tab="mcp">MCP</button>
+          <button class="tools-tab" type="button" data-tab="session">${_t("会话")}</button>
+        </div>
+        <div class="tools-list" id="agent-tools-list">
+          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
+          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
+        </div>
+        <label class="tools-autofix" id="agent-lsp-autofix-row"><input type="checkbox" id="agent-lsp-autofix"><span>${_t("启动失败时自动安装修复")}</span></label>
+        <div class="tools-list" id="agent-session-tools" style="display:none; overflow-y:auto;"></div>
+      </section>
 
       <!-- 消息列表 (滚动区域) -->
       <div class="msg-area-wrap">
@@ -1992,14 +2027,12 @@ export const template = `
           </div>
         </div>
         <!-- 回到底部悬浮圆球 -->
-        <button class="scroll-bottom-btn" id="agent-scroll-bottom-btn" title="${_t("滚动到底部")}">↓</button>
-        <!-- 悬浮「对话记录导航」按钮：点击展开右侧面板，列出当前会话的所有消息，点击跳转 -->
-        <button class="agent-outline-fab" id="agent-outline-fab" title="${_t("对话记录导航")}">📑<span class="outline-fab-badge" id="agent-outline-fab-badge" style="display:none;"></span></button>
+        <button class="scroll-bottom-btn" id="agent-scroll-bottom-btn" type="button" title="${_t("滚动到底部")}" aria-label="${_t("滚动到底部")}">${agentIcons.down}</button>
         <!-- 悬浮消息大纲面板 -->
         <div class="agent-outline-panel" id="agent-outline-panel">
           <div class="agent-outline-header">
-            <span class="agent-outline-title">📑 ${_t("对话记录")}<span class="agent-outline-count" id="agent-outline-count">0</span></span>
-            <button class="agent-outline-close" id="agent-outline-close" title="${_t("关闭")}">✕</button>
+            <span class="agent-outline-title">${agentIcons.outline}${_t("对话记录")}<span class="agent-outline-count" id="agent-outline-count">0</span></span>
+            <button class="agent-outline-close" id="agent-outline-close" type="button" title="${_t("关闭")}" aria-label="${_t("关闭")}">${agentIcons.close}</button>
           </div>
           <div class="agent-outline-list" id="agent-outline-list"></div>
         </div>
@@ -2008,24 +2041,26 @@ export const template = `
       <!-- Todo 固定面板（有 todos 时显示，实时反映完成状态） -->
       <div class="todos-panel" id="agent-todos-panel" style="display:none;">
         <div class="todos-panel-header" id="agent-todos-header">
-          <span>📋 ${_t("任务清单")}<span class="todos-panel-progress" id="agent-todos-progress"></span></span>
-          <span class="todos-panel-toggle">▾</span>
+          <span>${agentIcons.checklist}${_t("任务清单")}<span class="todos-panel-progress" id="agent-todos-progress"></span></span>
+          <span class="todos-panel-toggle" aria-hidden="true">${agentIcons.chevron}</span>
         </div>
         <div class="todos-panel-list" id="agent-todos-list"></div>
       </div>
 
       <!-- 输入框区域: textarea 在上, 工具栏在下 -->
+      <div class="agent-composer-dock">
       <div class="input-area">
-        <textarea class="input-textarea" id="agent-input" placeholder="${_t("输入消息... (Enter 发送, Shift+Enter 换行)")}" rows="1"></textarea>
+        <textarea class="input-textarea" id="agent-input" aria-label="${_t("消息内容")}" aria-describedby="agent-composer-hint" placeholder="${_t("描述任务，或继续对话…")}" rows="1"></textarea>
         <!-- 附件预览区 -->
         <div class="attach-preview-area" id="agent-attach-preview"></div>
         <!-- 底部工具栏: 模型▾ | 上下文用量 | 📎 📤发送 -->
         <div class="agent-input-toolbar">
+          <div class="agent-composer-settings">
           <!-- ① 模型选择下拉 -->
           <div class="toolbar-model-selector">
             <button class="model-current" id="agent-model-btn">
-              <span id="agent-model-name">Local Model</span>
-              <span class="dropdown-arrow">▾</span>
+              <span class="agent-model-gem" aria-hidden="true">${agentIcons.spark}</span><span id="agent-model-name">${_t("选择模型")}</span>
+              <span class="dropdown-arrow" aria-hidden="true">${agentIcons.chevron}</span>
             </button>
             <div class="model-dropdown" id="agent-model-dropdown">
             </div>
@@ -2033,9 +2068,9 @@ export const template = `
           <!-- ①b 推理强度下拉（原 Agent 设置→模型配置里的控件，移到模型选择右侧） -->
           <div class="toolbar-reasoning-selector">
             <button class="model-current toolbar-reasoning-btn" id="agent-reasoning-btn" title="${_t("推理强度")}：${_t("选「关闭」不启用模型思考（向支持该参数的模型发送 reasoning_effort: none）")}">
-              <span class="reasoning-icon">🧠</span>
+              <span class="reasoning-icon" aria-hidden="true">${agentIcons.reasoning}</span>
               <span id="agent-reasoning-name">medium</span>
-              <span class="dropdown-arrow">▾</span>
+              <span class="dropdown-arrow" aria-hidden="true">${agentIcons.chevron}</span>
             </button>
             <div class="model-dropdown reasoning-dropdown" id="agent-reasoning-dropdown">
               <div class="model-item reasoning-option" data-reasoning="off" role="option" aria-selected="false">${_t("关闭推理")}</div>
@@ -2046,9 +2081,9 @@ export const template = `
           </div>
           <div class="toolbar-decision-selector">
             <button class="model-current toolbar-decision-mode-btn" id="agent-decision-mode-btn" title="${_t("选择普通对话或 Choice / Bool / Score 决策输出模式；决策轮由服务端关闭推理，不改变你设置的推理强度")}" aria-pressed="false" disabled>
-              <span class="decision-mode-icon">◇</span>
+              <span class="decision-mode-icon" aria-hidden="true">${agentIcons.decision}</span>
               <span id="agent-decision-mode-name">${_t("普通对话")}</span>
-              <span class="dropdown-arrow">▾</span>
+              <span class="dropdown-arrow" aria-hidden="true">${agentIcons.chevron}</span>
             </button>
             <div class="model-dropdown decision-mode-dropdown" id="agent-decision-mode-dropdown">
               <div class="model-item decision-mode-option selected" data-decision-mode="text" role="option" aria-selected="true">${_t("普通对话")}</div>
@@ -2061,41 +2096,52 @@ export const template = `
           <!-- ②a 技能选择下拉（只显示用户/项目技能；选中后作为 markdown 附件随下一条消息发送） -->
           <div class="toolbar-skill-selector">
             <button class="model-current toolbar-skill-btn" id="agent-skill-btn" title="${_t("选择技能（仅显示用户与项目技能）；选中后将随下一条消息一起发送")}">
-              <span class="toolbar-skill-icon">🧩</span>
+              <span class="toolbar-skill-icon" aria-hidden="true">${agentIcons.skill}</span>
               <span id="agent-skill-name">${_t("技能")}</span>
-              <span class="dropdown-arrow">▾</span>
+              <span class="dropdown-arrow" aria-hidden="true">${agentIcons.chevron}</span>
             </button>
             <div class="model-dropdown" id="agent-skill-dropdown">
             </div>
           </div>
+          </div>
+          <div class="agent-composer-more">
+            <button class="agent-header-btn" id="agent-composer-more" type="button" aria-label="${_t("更多会话操作")}" title="${_t("更多会话操作")}" aria-expanded="false" aria-controls="agent-composer-extra">${agentIcons.more}</button>
+            <div class="agent-composer-extra" id="agent-composer-extra" hidden>
           <!-- ②a+ 手动压缩上下文：触发服务端生成摘要并替换历史；运行中按钮禁用 -->
           <button class="toolbar-compact-btn" id="agent-compact-btn" title="${_t("手动压缩上下文：将当前会话的历史消息生成摘要以释放上下文窗口")}" disabled>
-            <span class="compact-icon">🗜️</span>
+            <span class="compact-icon" aria-hidden="true">${agentIcons.compact}</span>
             <span class="compact-text">${_t("压缩上下文")}</span>
           </button>
           <!-- ②a++ 项目记忆：打开当前工作目录的跨会话持久记忆弹窗（查看/编辑 + 压缩时自动提取开关） -->
           <button class="toolbar-compact-btn" id="agent-memory-btn" title="${_t("查看当前工作目录的项目记忆（跨会话持久约束与决策）")}">
-            <span class="compact-icon">🧠</span>
+            <span class="compact-icon" aria-hidden="true">${agentIcons.memory}</span>
             <span class="compact-text">${_t("项目记忆")}</span>
           </button>
           <!-- ②b 微信消息开关：开 = 微信 Bot 消息进入当前打开的会话；关 = 不接收微信消息 -->
           <button class="toolbar-wx-btn" id="agent-wx-follow-btn" title="${_t("微信消息开关：开启后微信 Bot 消息进入当前打开的会话；关闭后不再接收微信消息")}">
-            <span class="wx-icon">💬</span>
+            <span class="wx-icon" aria-hidden="true">${agentIcons.chat}</span>
             <span class="wx-text">${_t("微信")}</span>
           </button>
-          <!-- ③ 上下文用量 -->
-          <div class="toolbar-context-usage" id="agent-context-usage">
-            <span class="usage-current">0</span>
-            <span class="usage-separator">/</span>
-            <span class="usage-max">0</span>
+            </div>
           </div>
           <!-- ④ 附件与发送 -->
           <div class="toolbar-actions">
-            <button class="toolbar-attach-btn" id="agent-attach-btn" title="${_t("添加附件")}">📎</button>
-            <button class="toolbar-stop-btn" id="agent-stop-btn" style="display:none" title="${_t("停止当前会话的运行")}">⏹ ${_t("停止")}</button>
-            <button class="toolbar-send-btn" id="agent-send-btn">📤 ${_t("发送")}</button>
+            <button class="toolbar-attach-btn" id="agent-attach-btn" type="button" title="${_t("添加附件")}" aria-label="${_t("添加附件")}">${agentIcons.attach}</button>
+            <button class="toolbar-stop-btn" id="agent-stop-btn" type="button" style="display:none" title="${_t("停止当前会话的运行")}">${agentIcons.stop}<span>${_t("停止")}</span></button>
+            <button class="toolbar-send-btn" id="agent-send-btn" type="button">${agentIcons.send}<span>${_t("发送")}</span></button>
           </div>
         </div>
+      </div>
+      <div class="agent-composer-footer">
+        <span id="agent-composer-hint" hidden>${_t("Enter 发送 · Shift + Enter 换行")}</span>
+        <div class="agent-performance-metrics" id="agent-performance-metrics" role="group" aria-label="${_t("当前轮性能")}">
+          <span class="agent-performance-metric" data-metric="ttft"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3-2M9 2h6M18 5l2-2"/></svg><span>TTFT</span><span class="msg-round-metric-value">—</span></span>
+          <span class="agent-performance-metric" data-metric="speed"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg><span class="msg-round-metric-value">—</span></span>
+          <span class="agent-performance-metric" data-metric="tokens"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v14c0 4 14 4 14 0V5M5 12c0 4 14 4 14 0"/></svg><span>Token</span><span class="msg-round-metric-value">—</span></span>
+          <span class="agent-performance-metric" data-metric="cache"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14h7"/></svg><span>${_t("缓存命中")}</span><span class="msg-round-metric-value">—</span></span>
+        </div>
+        <div class="toolbar-context-usage" id="agent-context-usage" title="${_t("上下文用量")}"><span class="agent-context-label">${_t("上下文")}</span><span class="usage-current">0</span><span class="usage-separator">/</span><span class="usage-max">0</span></div>
+      </div>
       </div>
     </div>
   </div>
@@ -2120,14 +2166,13 @@ export const template = `
     <span class="status-separator">·</span>
     <span class="status-item" id="agent-status-rounds">${_t("交互轮次: ")}0</span>
   </div>
-</div>
 
 <!-- 设置弹窗 -->
 <div class="settings-overlay" id="agent-settings-overlay">
   <div class="settings-modal">
     <div class="settings-header">
       <span class="settings-title">${_t("Agent 设置")}</span>
-      <button class="settings-close" id="agent-settings-close">✕</button>
+      <button class="settings-close" id="agent-settings-close" type="button" aria-label="${_t("关闭")}">${agentIcons.close}</button>
     </div>
     <div class="settings-body">
 
@@ -2199,7 +2244,7 @@ export const template = `
   <div class="settings-modal">
     <div class="settings-header">
       <span class="settings-title">${_t("项目记忆")}</span>
-      <button class="settings-close" id="agent-project-memory-close">✕</button>
+      <button class="settings-close" id="agent-project-memory-close" type="button" aria-label="${_t("关闭")}">${agentIcons.close}</button>
     </div>
     <div class="settings-body">
       <div class="param-row">
@@ -2239,7 +2284,7 @@ export const template = `
   <div class="settings-modal" style="width:440px;">
     <div class="settings-header">
       <span class="settings-title" id="memory-dialog-title">${_t("添加记忆")}</span>
-      <button class="settings-close" id="agent-memory-dialog-close">✕</button>
+      <button class="settings-close" id="agent-memory-dialog-close" type="button" aria-label="${_t("关闭")}">${agentIcons.close}</button>
     </div>
     <div class="settings-body">
       <div class="param-row" style="flex-direction:column;gap:6px;">
@@ -2264,7 +2309,7 @@ export const template = `
   <div class="settings-modal" style="width:480px;">
     <div class="settings-header">
       <span class="settings-title" id="mcp-dialog-title">${_t("添加 MCP")}</span>
-      <button class="settings-close" id="agent-mcp-dialog-close">✕</button>
+      <button class="settings-close" id="agent-mcp-dialog-close" type="button" aria-label="${_t("关闭")}">${agentIcons.close}</button>
     </div>
     <div class="settings-body">
       <div class="param-row" style="flex-direction:column;gap:6px;">
@@ -2295,5 +2340,6 @@ export const template = `
       </div>
     </div>
   </div>
+</div>
 </div>
 `;

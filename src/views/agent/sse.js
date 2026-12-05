@@ -176,6 +176,8 @@ export function cancelScheduledLoadTools() {
 function onSSEEventReceived(event) {
   var payload = event.payload;
   var eventWsId = payload && payload.workspace_id;
+  // 不允许把无归属事件写进 undefined 工作区或误投到当前会话。
+  if (!eventWsId) { log.warn("SSE", "收到缺少 workspace_id 的事件，已跳过"); return; }
   var rawData0 = payload.data || payload;
   var evType0 = rawData0.type || payload.type || "";
   var isDelta = evType0 === "message" && rawData0.payload && rawData0.payload.type === "updated";
@@ -256,16 +258,6 @@ export async function setupSSEListener() {
   if (S.sseListener) { try { S.sseListener(); } catch (_) {} S.sseListener = null; }
   if (typeof listen !== "function") { console.warn("[agent] listen 不是函数"); return; }
 
-  // 通知后端开始订阅 SSE（必须等待完成，否则消息发出后 SSE 还没连上）
-  try {
-    await invoke("agent_subscribe_events", {
-      workspaceId: S.serverInfo.workspace_id,
-      clientId: S.clientId
-    });
-    console.log("[agent] agent_subscribe_events 完成");
-  } catch (e) {
-    console.warn("[agent] agent_subscribe_events 失败:", e);
-  }
 
   try {
     // 必须 await：listen() 返回 Promise，不 await 会导致 sseListener 存的是 Promise，
@@ -283,7 +275,16 @@ export async function setupSSEListener() {
     S.sseErrorUnlisten = await listen("agent-sse-error", function() {
       reconnectSSE();
     });
-  } catch (_) {}
+    // 先注册事件和断线监听，再连接服务端，避免首条事件落在监听空窗。
+    await invoke("agent_subscribe_events", {
+      workspaceId: S.serverInfo.workspace_id,
+      clientId: S.clientId
+    });
+    console.log("[agent] agent_subscribe_events 完成");
+  } catch (e) {
+    console.warn("[agent] agent_subscribe_events 失败:", e);
+    throw e;
+  }
 }
 
 // SSE 断线重连

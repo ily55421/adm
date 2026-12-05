@@ -41,6 +41,20 @@
 - 标题结果通过 `UPDATE ... WHERE title = <兜底标题>` 原子条件写入；如果用户在请求期间手动重命名，会保留用户标题，不被迟到的模型结果覆盖。
 - 标题请求与主对话共用本工作区自带的源码 sidecar，但互不等待；标题慢或挂起不能阻止主轮输出、工具调用和 `run_complete`。
 
+## 流式消息即时发布
+
+- `agent.go` 将 SSE 更新与数据库落盘分开：首个正文/推理/工具参数片段立即发布，后续使用 `streamUpdates` 在约 60ms 窗口合并并尾随冲刷；模型在最后一片后暂停时也会更新界面。SQLite 中间保存仍按约 900ms 节流，流结束、错误和取消照常保存终态；读消息快照不代替实时事件。
+- 工具参数生成期间创建同一个 `tool_call` part 并显示 `finished:false`，定型后覆盖该 part；首片显示 ID 稳定，实际执行使用供应商完整分段 ID（缺失时使用生成 ID），工具参数与执行顺序保持原契约。
+- 合并器在流回调线程序列化不可变快照，定时器不读仍在修改的 map；`Close` 在 finish / run_complete 前同步冲刷并停止，终态之后不能出现旧增量。Broker 入队前也序列化 payload，防止异步编码与流回调并发读写；慢订阅队列满时关闭该订阅，已有有序前缀读完后 EOF，桌面重连并拉取快照，不创建无序发送 goroutine。
+- 回归：`stream_updates_test.go` 覆盖首片/尾片/关闭顺序；`pubsub_stream_test.go` 覆盖不可变载荷、满队列和并发挂接；`agent_stream_test.go` 使用隔离配置与本地假模型，验证模型暂停时正文、推理和工具参数已可见，以及错误/取消前尾片冲刷与完整工具 ID。
+
+## 每轮模型性能与用量记录
+
+- 主 Agent 每次 `LLMClient.Stream` 调用独立记录 `model_metrics`：`started_at_ms`、`first_token_at_ms`、`finished_at_ms`、`ttft_ms`、`generation_ms`，以及供应商返回的 `prompt_tokens`、`completion_tokens`、`cached_prompt_tokens`。首字包括正文、思考和工具名称/参数，协议 ID / role / finish 不算；生成时长从首个可见增量到流结束，不含首字等待和工具执行。
+- 流式更新在首个现有 part 的 `data.model_metrics` 上携带 TTFT，不提前插入 finish；正常、错误和取消收尾均将最终记录放到 finish 的 `data.model_metrics`，清除临时副本。沿用现有 parts JSON 落盘，不增加数据库列；重新加载、应用重启后仍可读取，统计数据不进入下一次模型上下文。
+- OpenAI-compatible usage 独立于 choices 解析，包括 `choices:[]` 的尾块；仅当输入/输出字段实际提供且非负时记录真实用量。缓存读取标准 `prompt_tokens_details.cached_tokens`，兼容 `prompt_cache_hit_tokens`，标准字段优先；缺失与真实 0 分开，越界缓存字段忽略。重复 usage 按最新有效快照覆盖，不累计。
+- `request_metrics_test.go` 验证实时 TTFT、终态采样、SQLite 重开保留和完整 Agent 用量链路；`llm_usage_test.go` 验证 usage-only、缓存兼容字段、零/缺失/异常值及推理降级兼容。标题、召回改写等辅助请求不计入对话轮次指标。
+
 ## 后台任务
 
 - `job_output` 缺省 `wait=true`，默认等待 120 秒；`timeout` 限制在 1–300 秒。`wait=false` 保留非阻塞快照行为。

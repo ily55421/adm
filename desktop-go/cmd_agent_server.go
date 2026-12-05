@@ -66,14 +66,25 @@ func (b *desktopBridge) setWorkspace(id string) {
 	b.mu.Unlock()
 }
 
-// startSubscription 取消旧订阅并启动新的工作区 SSE 订阅。
-func (b *desktopBridge) startSubscription(a *App, workspaceID, clientID string) {
+const agentSSEReadyTimeout = 10 * time.Second
+
+type workspaceEventSubscriber func(context.Context, string, string, func([]byte), func()) error
+
+// startSubscription 取消旧订阅，等待新工作区 SSE 收到 HTTP 200 后才返回成功。
+func (b *desktopBridge) startSubscription(a *App, workspaceID, clientID string) error {
+	return b.startSubscriptionWithSink(a.ctx, workspaceID, clientID, agentSSEReadyTimeout, subscribeWorkspaceEvents, func(name string, payload any) {
+		wailsruntime.EventsEmit(a.ctx, name, payload)
+	})
+}
+
+// startSubscriptionWithSink 复用生产订阅逻辑，允许测试直接验证前端事件契约。
+func (b *desktopBridge) startSubscriptionWithSink(parent context.Context, workspaceID, clientID string, readyTimeout time.Duration, subscribe workspaceEventSubscriber, emit func(string, any)) error {
 	b.mu.Lock()
 	if b.cancelSub != nil {
 		b.cancelSub()
 		b.cancelSub = nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	b.cancelSub = cancel
 	b.workspace = workspaceID
 	if clientID != "" {
@@ -81,20 +92,51 @@ func (b *desktopBridge) startSubscription(a *App, workspaceID, clientID string) 
 	}
 	b.mu.Unlock()
 
+	ready := make(chan error, 1)
+	var readyOnce sync.Once
+	notifyReady := func(err error) { readyOnce.Do(func() { ready <- err }) }
+	timer := time.NewTimer(readyTimeout)
+	defer timer.Stop()
 	go func() {
-		err := subscribeWorkspaceEvents(ctx, workspaceID, clientID, func(payload []byte) {
+		defer cancel()
+		err := subscribe(ctx, workspaceID, clientID, func(payload []byte) {
+			if ctx.Err() != nil {
+				return
+			}
 			var event any
 			if json.Unmarshal(payload, &event) != nil {
 				return
 			}
-			wailsruntime.EventsEmit(a.ctx, "agent-sse-event", event)
-		}, func(err error) {
-			wailsruntime.EventsEmit(a.ctx, "agent-sse-error", err.Error())
-		})
-		if err != nil && ctx.Err() == nil && a.ctx != nil {
-			wailsruntime.EventsEmit(a.ctx, "agent-sse-error", err.Error())
+			emit("agent-sse-event", map[string]any{"workspace_id": workspaceID, "data": event})
+		}, func() { notifyReady(ctx.Err()) })
+		if ctx.Err() != nil {
+			notifyReady(ctx.Err())
+			return
+		}
+		if err == nil {
+			err = fmt.Errorf("Agent 事件流已关闭")
+		}
+		notifyReady(err)
+		if ctx.Err() == nil {
+			emit("agent-sse-error", err.Error())
 		}
 	}()
+
+	select {
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		// 读流结束会释放 ctx；优先保留已收到的握手结果或连接错误。
+		select {
+		case err := <-ready:
+			return err
+		default:
+			return ctx.Err()
+		}
+	case <-timer.C:
+		cancel()
+		return fmt.Errorf("等待 Agent 事件流就绪超时: %w", context.DeadlineExceeded)
+	}
 }
 
 func (b *desktopBridge) stopSubscription() {

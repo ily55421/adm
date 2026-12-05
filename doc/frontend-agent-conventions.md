@@ -36,8 +36,11 @@
   - `session.js ↔ ws_tree.js ↔ workspace.js` 存在 ESM 循环 import，全部是**运行时才解引用的活跃绑定**（模块顶层无调用），属有意为之；新增顶层调用前先想清楚求值顺序。
   - **目录右键菜单**：右键目录行（或聚焦后按 `Shift+F10` / 菜单键）显示真实目录路径与「打开文件夹」，经 Tauri `open_workdir_folder` 打开对应文件夹；不切换工作区、不创建会话。菜单位置限制在窗口内，Esc、Tab、点击外部、滚动、失焦、窗口缩放及视图卸载均清理菜单和监听；失败走 `reportError`。
   - **树刷新与可读性**：目录/会话行的操作按钮始终占位，仅改变透明度，避免悬停挤压标题；会话有缩进引导线和完整标题提示。按目录、会话标题、当前选择及运行态计算渲染签名，无变化保留 DOM，有变化保留树滚动位置及目录/会话行焦点。Enter/空格支持展开目录与选择会话。
-  - **消息与输入区样式**：侧栏默认 272px，窄窗口 248px；消息轮容器、正文、输入区使用现有主题变量和一致圆角/留白，工具栏允许换行，系统减少动态效果偏好会缩短动画。
+  - **会话工作台布局**：以 `admx-ui-redesign.html` 的视觉设计为基准，使用细边框侧栏、66px 面包屑标题栏、蓝色用户气泡与助手回复卡片。侧栏默认 264px，窗口 ≤1023px 时 232px、≤760px 时 208px，≤560px 为可关闭的覆盖式导航；顶部按钮保留折叠偏好 `admx_agent_sidebar_collapsed_v1`，窄屏支持外点/Esc/选择会话后收起。工具列表位于右上「工具与扩展」，Skill/LSP/MCP/会话页签保留原 ID、数据与事件归属；工具和大纲互斥，关闭后焦点返回。正文、清单与输入区统一到最大 850px；模型/推理/决策/技能与发送分组，压缩、项目记忆、微信保留在「更多」。输入框下常驻本轮性能与上下文用量；快捷键通过输入框的无障碍说明保留。`redesign_styles.js` 的全部主题变量限定于 `.agent-root`，浅色沿用设计稿蓝白配色，深色与 sepia 保持可读，不修改用户全局主题配置；设置、记忆与 MCP 弹窗位于该根内以继承配色。原有任务清单、折叠、撤销和统计继续可用。
 
+- **助手回复卡片**：`render.js` 在实际助手正文上添加 `.agent-message-header`（助手标识、真实模型标签）与 `.agent-answer-content`；仅工具/思考消息标记 `.agent-activity-message`，继续使用原有可展开详情。新增外观节点不包裹 `[data-pk]`，part 必须仍直属 `.msg`，保证流式正文、工具参数与结果能原位更新，用户展开的 details 不因装饰节点丢失。
+- **复制回复**：卡片底部 `.agent-message-copy` 在点击时先冲刷待发布的 Store 快照，再取当前消息的最新正文，兼容 `parts[].data.text` 和旧格式 `content`；复用 `clipboardWriteText` 的浏览器剪贴板与原生降级。只复制正文，不拼入工具输入/输出；错误走 `reportError`，成功反馈短暂显示「已复制」。
+- **发送按钮的图标与状态**：`updateSendButton` 只改独立文字节点和 SVG 图形，不再用 `textContent` 清空整个按钮；排队时仍为「取消排队」，当前运行时仍可发送插入，停止按钮独立显示，按钮无障碍名称随状态同步。
 - **工作区会话按目录恢复**（`session.js` + `workspace.js`）：`admx_last_session_by_workdir_v1` 以规范化目录路径记住每个目录上次打开的会话；切换时先恢复 Store 快照并立即切换 Rust 当前 workspace / 微信跟随会话，再异步拉取列表与消息。首次发送才创建会话；空目录在服务端成功返回空列表后保持“选择或创建会话”，不预建空记录。
 - **列表和详情响应必须验证归属**：会话列表请求按 workspace token 丢弃旧响应；`selectConversation` 的详情/消息响应和错误分支同时检查 request sequence、active workspace 与 current session。`current-session` POST 串行化，避免 A→B→A 的迟到 IPC 覆盖最新选择。响应格式错误保留缓存并显示重试，不得伪装为“暂无会话”。
 - **工作区切换先呈现后初始化**：UI/状态池恢复同步完成；首次 workspace 的 `/agent/init` 用按 workspace 共用的 Promise 去重，权限模式和自动压缩初始化后台完成；Rust `switch_workspace` 用单一 Promise 队列串行化。会话/工具/模型刷新显式绑定 workspace，回调只可更新仍活跃的 workspace。
@@ -46,9 +49,10 @@
 - **工具栏显隐必须随工作区切换重算**（`workspace.js` `switchToWorkspace` 末尾调 `updateSendButton()`）：后台 workspace 的 `run_complete` 只更新状态池、不走 UI 副作用（`sse.js` 按 active workspace 过滤），而「停止」按钮的显隐只由 `updateSendButton()` 维护。切换时不重算会沿用上一个工作区的按钮状态——任务早已结束「停止」仍常驻（点它 `cancelCurrentRun` 因 `activeRun` 为空直接返回，无副作用但误导），或切进正在运行的工作区却看不到停止按钮。
 - **标题栏（`.chat-header` 的 `#agent-conv-title`）也必须随工作区切换重算**：`store.setActive` 只把目标 workspace 的 `currentConv` 恢复到状态池、不碰 DOM，切回已访问过的工作目录时标题栏会残留上一个工作区的会话名，与下方消息区（`renderMessages` 已按恢复的会话重绘）自相矛盾。`switchToWorkspace` 的非首次进入分支用 `syncConvTitle()` 按恢复后的 `currentConvId` 重写标题（会话列表里同 id 的项优先，服务器标题更新后以列表为准），并在 `loadConversations()` 之后再同步一次。**不能无条件写占位文案**：`currentConvId` 为空时 `loadConversations` 会自动选中/新建会话并自行写标题，抢先写「选择或创建一个会话」会把「新会话」冲掉——所以 `syncConvTitle` 在 `currentConvId` 为空时直接返回、不动 DOM。
 - **底部状态栏统计**：工具调用 / 交互轮次仍按已加载的完整消息集合统计，口径不变；Store 现在在全量消息替换/恢复时重算，在新增、更新、删除单条消息时调整计数，`renderMessages` 只读取缓存计数并更新 DOM，避免流式期间每帧扫描整段历史。
-- **每轮底部统计**（`render.js` + `round_metrics.js`）：每条 user 消息对应的 `.msg-round` 底部固定有 `.msg-round-stats`，折叠后仍显示发起、结束（记录）、耗时、Token（文本估算）、工具调用、模型交互；无 user 的前导轮不显示。去掉展开轮的 200px 最小高度，短回复随内容收缩；正文不被 flex 压缩，长内容在轮内滚动，统计栏位于正文之后且允许换行。
-  - **时间口径**：发起时间来自该轮 user `created_at`（本地待发送气泡补客户端时间，正式消息到达后替换）；结束（记录）取本轮最后一条已保存回复的 `created_at` / `updated_at` 最大值，历史耗时为二者之差。兼容 Unix 秒、毫秒、ISO，缺少回复/无效时间显示 `—`；记录时间不冒充服务端精确运行结束时间。运行/排队期间显示「进行中/排队中」及含等待的实时耗时。
-  - **Token 口径**：当前 Message / RunComplete 契约没有单轮 usage，不能用会话累计 `prompt_tokens` / `completion_tokens` 或 `context_tokens` 代替。仅对该轮保存的正文、推理、工具输入/结果和 shell 文本按 CJK≈1 token/字、其它≈4字符/token 估算，显式显示 `~` 和「文本估算」并附口径提示；不含反复发送的历史上下文、系统提示词、图片及供应商隐藏 token，**不代表实际计费用量**。临时/本地错误消息不计入；工具调用只数 `tool_call`，模型交互沿用 assistant 消息数。
+- **每轮底部统计**（`render.js` + `round_metrics.js`）：每条 user 消息对应的 `.msg-round` 底部固定有 `.msg-round-stats`，折叠后仍显示。第一行记录 TTFT、生成速度、Token、缓存命中率，第二行保留发起、结束（记录）、耗时、工具调用和模型交互；无 user 的前导轮不显示。各项有口径提示，窄空间自动换行。
+  - **时间口径**：发起时间来自本轮 user `created_at`；结束（记录）取本轮最后一条已保存回复的 `created_at` / `updated_at` 最大值，不冒充服务端精确运行结束时间。运行/排队期间显示状态及含等待的实时耗时。TTFT 取本轮首次主模型请求开始到首个正文、思考或工具参数增量；只有协议 ID、role、finish 的块不算首字，不含客户端排队和工具执行。收到首段后即可显示，旧历史缺少记录时为 `—`。
+  - **实际用量与速度**：读取 assistant `parts[].data.model_metrics`；流式阶段在首个 part 上，结束后仅保存在 finish 上。实际 Token = 本轮各次主模型调用的输入+输出总量，含反复发送的上下文，不含标题等辅助请求；部分调用尚无用量时标「Token（已返回）」且提示 X/N 次。生成速度 = 实际总输出 Token / 各次请求首增量至流结束的总时长，缓存率 = 总缓存输入 Token / 总输入 Token，按总量加权，不平均各次速度或百分比；任一调用缺相应数据时为 `—`，明确返回零缓存时为 `0%`。没有实际用量的旧记录继续按正文/推理/工具文本显示 `~` 和「文本估算」，不代表计费用量。临时/本地错误消息不计入；工具调用只数 `tool_call`，模型交互沿用 assistant 消息数。
+  - **固定性能底栏**：输入框下方的 `#agent-performance-metrics` 位于消息滚动区外，常显当前会话最新一轮的 TTFT、生成速度、Token 和缓存命中率；消息滚动和轮次折叠不改变其位置。与轮级记录共用 `updateMetricDisplay`，流式、收尾、历史重新载入、会话/工作区切换均随 `renderMessages` 同步；新一轮不沿用上一轮值，空会话四项均显示 `—`，旧历史 Token 继续带 `~`，悬停与无障碍名称说明实际/估算/部分用量的口径。窄窗口允许整项换行，上下文用量仍在同一底栏。
 - **增量更新**：轮级 Token 等指标继续按不可变消息对象用 WeakMap 缓存；会话级工具调用 / assistant 轮次计数改由 `store.js` 按消息变更增量维护，全量消息刷新时重算。每秒仅更新末轮统计节点，不重绘正文、不自动滚底，拖拽选区期间暂停 DOM 写入；运行结束、空消息、切会话或 `resetSelectGuard`（视图卸载）时停止计时器。
 - **历史轮按需渲染**：折叠历史轮保留标题与轮级统计，卸载其中的消息 DOM（运行中的“正在工作”指示器保留）；标题点击或右侧大纲跳转时才用最新轮数据构建消息节点，右键折叠同样回收节点。该优化减少长会话常驻 DOM，但 `/messages` 仍按现有接口加载完整历史，不代表服务端分页已实现。
 - **撤销入口挂在每个对话容器上**（`src/views/agent/undo.js` + `render.js` 的 `buildRoundNode`）：标题栏的那个「撤销上一轮对话」按钮已删除，改为每轮 `.msg-round-header` 右侧一个 `↶`（`.msg-round-undo`）——点它撤销**这一轮及其之后的所有轮次**（跨轮撤销）。服务端 `POST .../undo` 支持可选 `anchor`（该轮起始 user 消息 ID），桌面端**一次调用**带 anchor 完成跨轮回滚；不带 anchor 退回「只回滚最后一轮」（TUI `ctrl+b`）。成功后 `selectConversation` 重拉会话。特殊状态与文案约束：
@@ -63,4 +67,8 @@
 ## Markdown 显示与流式更新
 
 - `utils.js` 先按块识别围栏代码（包括尚未闭合的流式代码）、标题、段落、有序/无序嵌套列表、引用、分隔线与表格，再做行内代码/强调/链接转换。代码内容保留缩进与换行，HTML 按文本转义，只有 http(s) 链接可点击；避免代码中的星号、链接或表格标记被二次渲染。
-- 块内容使用 `.agent-markdown`，以正常空白排版；代码块单独 `white-space: pre` 并横向滚动，避免气泡的 `pre-wrap` 把 HTML 块间空白放大。缓存与 rAF/80ms 合并仍保留；纯文本判定必须覆盖新增块语法。Markdown 节流回调同样遵守拖拽选择保护，并丢弃已卸载节点的待更新内容。
+- 块内容使用 `.agent-markdown`，以正常空白排版；代码块单独 `white-space: pre` 并横向滚动，避免气泡的 `pre-wrap` 把 HTML 块间空白放大。缓存与 rAF/80ms 合并保留；Markdown 尾随写入改变高度后，自动跟随模式再次滚底，用户手动滚动、选区保护和隐藏页不受干扰。
+- **发布与渲染必须有序**：`renderMessages` 读取 `S.messages` 前调用 `store.flushMessageSnapshots()`，避免 `created` 先排渲染帧、`updated` 后排快照帧时读到旧消息且永不补绘。消息签名同时包含 WeakMap 对象版本；SSE/HTTP 以新对象替换消息后，即使正文、推理或工具参数长度相同也必须更新，不能只按长度跳过。
+- **SSE 监听先于连接**：先注册 `agent-sse-event` / `agent-sse-error`，再等待宿主订阅握手；缺少 `workspace_id` 的事件拒绝写 Store。宿主转发契约为 `{workspace_id, data: {type, payload}}`，工作区不能从当前选择猜测，后台消息只更新所属状态池。
+- **浏览器回归**：运行 `node scripts/agent-ui-regression.mjs`，打开输出的本地地址，在控制台执行 `await runAgentRedesignRegressions()`（包含原 `runAgentRegressions()`）；夹具使用真实业务模板、Store、SSE 与渲染模块和合成消息，覆盖同帧末次增量、等长替换、Markdown 尾段、选择保护、后台工作区隔离、侧栏/工具/更多操作，以及卡片 part 直属关系、复制最新正文/旧格式正文和工具详情节点复用。`showDesignPreview('light')` / `showDesignPreview('vscode')` 用于查看完整主题样例。不调用真实配置或模型，剪贴板检查使用模拟写入；该检查补充 Vue `pnpm typecheck`，后者不覆盖静态 ESM 的运行行为。
+- **统计回归**：`node --test scripts/round-metrics.test.mjs` 覆盖完整/部分/缺失用量、真实零、加权速度与命中率、流式 TTFT、重载保持及旧历史估算；浏览器夹具补充记录行、折叠、历史消息重新加载、固定底栏的滚动位置、最新轮次映射和切会话清空检查。

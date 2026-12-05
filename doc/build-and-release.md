@@ -48,6 +48,8 @@
 - 业务界面直接复用 `src/`（无构建静态 ESM），由 `tauri-shim.js` 把 `invoke`/`listen` 适配到 Go 命令层。已迁移：设置读写（`config.json` 透传并同步 `admAgent.json` 关键开关）、Agent 服务控制与 `agent_http_request`/SSE 转发、工作区与工作目录、会话与消息、附件与剪贴板、打开链接/目录/文件对话框、技能与 MCP 列表、项目记忆。未迁移并显式报错：模型管理与 llama.cpp、Docker 模型、iLink、应用自更新、LSP 一键修复、技能商店安装。
 - 云端模型管理按桌面端契约实现：`admAgent.json` 的 `providers` 是**对象映射**（`key → provider`，跳过自动管理的 `local`）；`add/update` 写 `{name, base_url, type:"openai-compat", api_key, models:[{id, name, ctx_size, context_window, supports_images, can_reason, reasoning_levels, default_reasoning_effort}]}`，`model_id` 必填且保留大小写；`probe_models_endpoint` 返回**模型 ID 数组**（解析 `{"data":[{"id":…}]}` 或直接数组，10s 超时）。
 - Agent 事件流（`agent_subscribe_events`）必须先用 `http.ReadResponse` 解码服务端的 **chunked** SSE，再逐行提取 `data:`；直接裸读原始流会把 chunk 长度行夹进事件正文，长事件被截断后整条丢失，界面表现为服务端已完成却永远停在“正在工作”。回归测试见 `desktop-go/sse_test.go`（含跨 chunk 边界与真实管道路径）。
+- SSE 转发必须携带订阅时捕获的工作区 ID：`{workspace_id, data: <服务端事件>}`。`agent_subscribe_events` 最多等待 10 秒拿到 HTTP 200 才返回成功，前端先注册监听再调用；服务端自然 EOF 触发 `agent-sse-error` 并重连，主动取消不触发重连。`desktop-go/agent_sse_test.go` 覆盖工作区信封、握手就绪、拒绝/超时、EOF 与取消，使用 `httptest` 和内存流，不接真实用户服务。
+- Windows 免安装 ZIP 包含 `ADMX.exe`、`README.txt` 与 `SHA256SUMS.txt`；前端和源码 sidecar 内嵌，仍需要 WebView2 Runtime。免安装包沿用 `%LOCALAPPDATA%` 数据目录；验证时使用 scratch 内隔离数据和独立管道，包内不带用户配置。多个路径共用单实例锁，更新验证必须核对实际运行 EXE 路径，避免第二次启动仅唤醒旧窗口。
 - `desktop-go/frontend/` 的 Vue 3 验证页仍保留在仓库（类型检查照跑），但不再进入打包链路；打包使用 `src/` 业务界面。
 - 历史 `src-tauri/` bundle 规则、Linux deb/AppImage 依赖和旧 sidecar 路径不属于当前 Go 构建链；迁移未完成前保留作参考，不由新入口调用。
 - `doc/admx-server-baseline.json` 是旧官方二进制历史快照，不代表当前源码 Agent server 的构建或安装证据；当前桌面构建仅依赖 `server/` 与 Go module 文件。

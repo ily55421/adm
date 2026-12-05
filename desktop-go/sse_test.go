@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,8 +42,8 @@ func TestReadSSEStreamAcrossChunkBoundary(t *testing.T) {
 
 	var got []string
 	decoded := httputil.NewChunkedReader(&raw)
-	if err := readSSEStream(context.Background(), decoded, func(p []byte) { got = append(got, string(p)) }, nil); err != nil {
-		t.Fatalf("readSSEStream: %v", err)
+	if err := readSSEStream(context.Background(), decoded, func(p []byte) { got = append(got, string(p)) }, nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("readSSEStream 应返回 EOF，实际: %v", err)
 	}
 	if len(got) != 1 {
 		t.Fatalf("应收到 1 条事件，实际 %d 条", len(got))
@@ -59,8 +61,8 @@ func TestReadSSEStreamIgnoresHeartbeat(t *testing.T) {
 	_ = writer.Close()
 
 	var got []string
-	if err := readSSEStream(context.Background(), httputil.NewChunkedReader(&raw), func(p []byte) { got = append(got, string(p)) }, nil); err != nil {
-		t.Fatalf("readSSEStream: %v", err)
+	if err := readSSEStream(context.Background(), httputil.NewChunkedReader(&raw), func(p []byte) { got = append(got, string(p)) }, nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("readSSEStream 应返回 EOF，实际: %v", err)
 	}
 	if len(got) != 1 || got[0] != `{"type":"run_complete"}` {
 		t.Fatalf("心跳应被忽略、只保留 data 行，实际 %v", got)
@@ -85,11 +87,14 @@ func TestChunkedSSEResponseParses(t *testing.T) {
 	}))
 	defer server.Close()
 
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 3*time.Second)
 	if err != nil {
 		t.Fatalf("连接测试服务器失败: %v", err)
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("设置测试连接截止时间失败: %v", err)
+	}
 	if _, err := fmt.Fprintf(conn, "GET /events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"); err != nil {
 		t.Fatalf("发送订阅请求失败: %v", err)
 	}
@@ -107,8 +112,8 @@ func TestChunkedSSEResponseParses(t *testing.T) {
 	}
 
 	var got []string
-	if err := readSSEStream(context.Background(), response.Body, func(p []byte) { got = append(got, string(p)) }, nil); err != nil {
-		t.Fatalf("readSSEStream: %v", err)
+	if err := readSSEStream(context.Background(), response.Body, func(p []byte) { got = append(got, string(p)) }, nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("readSSEStream 应返回 EOF，实际: %v", err)
 	}
 	if len(got) != 1 || got[0] != `{"type":"run_complete"}` {
 		t.Fatalf("chunked SSE 解析结果错误: %v", got)
@@ -140,16 +145,23 @@ func TestSubscribeWorkspaceEventsLive(t *testing.T) {
 	}()
 
 	events := make(chan string, 64)
+	ready := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		_ = subscribeWorkspaceEvents(ctx, workspace.ID, clientID, func(payload []byte) {
+		done <- subscribeWorkspaceEvents(ctx, workspace.ID, clientID, func(payload []byte) {
 			select {
 			case events <- string(payload):
 			default:
 			}
-		}, func(err error) { t.Logf("订阅回调错误: %v", err) })
+		}, func() { close(ready) })
 	}()
-	// 给订阅一点时间完成握手。
-	time.Sleep(700 * time.Millisecond)
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("订阅就绪前已结束: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("等待订阅就绪失败: %v", ctx.Err())
+	}
 
 	if _, err := agentJSON(ctx, "POST", "/v1/workspaces/"+workspace.ID+"/sessions", map[string]any{"title": "live-sse-probe"}); err != nil {
 		t.Fatalf("创建会话失败: %v", err)

@@ -373,22 +373,29 @@ loop:
 		// 流式增量聚合
 		var reasoningPart *Part
 		var textPart *Part
-		type toolAcc struct{ id, name, args strings.Builder }
+		type toolAcc struct {
+			id, name, args strings.Builder
+			displayID      string
+			partIndex      int
+		}
 		var toolAccs = map[int]*toolAcc{}
 		var toolOrder []int
 		var finishReason string
 		lastPersist := time.Now()
+		updates := newStreamUpdates(ws.broker)
 
-		persist := func(force bool) {
-			if time.Since(lastPersist) < 900*time.Millisecond && !force {
+		persist := func() {
+			if time.Since(lastPersist) < 900*time.Millisecond {
 				return
 			}
 			lastPersist = time.Now()
 			_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
-			ws.broker.Publish("message", "updated", assistantMsg)
 		}
 
+		requestMetrics := newModelRequestMetrics(time.Now())
 		stepTok, stepCTok, streamErr := llm.Stream(ctx, llmMsgs, llmOpts, func(d StreamDelta) error {
+			requestMetrics.observe(d, time.Now())
+			changed := false
 			if d.Reasoning != "" {
 				if reasoningPart == nil {
 					assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "reasoning", Data: map[string]any{
@@ -397,7 +404,7 @@ loop:
 					reasoningPart = &assistantMsg.Parts[len(assistantMsg.Parts)-1]
 				}
 				reasoningPart.Data["thinking"] = reasoningPart.Data["thinking"].(string) + d.Reasoning
-				persist(false)
+				changed = true
 			}
 			if d.Content != "" {
 				if textPart == nil {
@@ -405,12 +412,18 @@ loop:
 					textPart = &assistantMsg.Parts[len(assistantMsg.Parts)-1]
 				}
 				textPart.Data["text"] = textPart.Data["text"].(string) + d.Content
-				persist(false)
+				changed = true
 			}
 			if d.ToolName != "" || d.ToolArgs != "" || d.ToolID != "" {
 				acc, exists := toolAccs[d.ToolIndex]
 				if !exists {
-					acc = &toolAcc{}
+					id := d.ToolID
+					if id == "" {
+						id = "call_" + fmt.Sprintf("%02d_", step) + randHex(22)
+					}
+					// 展示 ID 在生成期间固定，执行 ID 仍完整拼接供应商的所有分片。
+					acc = &toolAcc{displayID: id, partIndex: len(assistantMsg.Parts)}
+					assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "tool_call"})
 					toolAccs[d.ToolIndex] = acc
 					toolOrder = append(toolOrder, d.ToolIndex)
 				}
@@ -421,19 +434,31 @@ loop:
 					acc.name.WriteString(d.ToolName)
 				}
 				acc.args.WriteString(d.ToolArgs)
+				assistantMsg.Parts[acc.partIndex].Data = map[string]any{
+					"id": acc.displayID, "name": acc.name.String(), "input": acc.args.String(),
+					"provider_executed": false, "finished": false,
+				}
+				changed = true
 			}
 			if d.FinishReason != "" {
 				finishReason = d.FinishReason
 			}
+			if changed || d.HasUsage {
+				requestMetrics.applyLive(&assistantMsg)
+				updates.Update(assistantMsg)
+				persist()
+			}
 			return nil
 		})
-		if streamErr != nil {
+		// 流返回后先同步冲刷并关闭，避免 finish 或 run_complete 后出现旧更新。
+		updates.Close()
+		if streamErr != nil || ctx.Err() != nil {
 			reason := "error"
 			if ctx.Err() != nil {
 				cancelled = true
 				reason = "canceled"
 			}
-			assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "finish", Data: map[string]any{"reason": reason, "time": nowSec()}})
+			requestMetrics.appendFinish(&assistantMsg, reason, time.Now())
 			_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
 			ws.store.FinishMessage(assistantMsg.ID)
 			ws.broker.Publish("message", "updated", assistantMsg)
@@ -454,13 +479,13 @@ loop:
 			acc := toolAccs[idx]
 			id := acc.id.String()
 			if id == "" {
-				id = "call_" + fmt.Sprintf("%02d_", step) + randHex(22)
+				id = acc.displayID
 			}
 			toolCalls = append(toolCalls, struct{ id, name, args string }{id, acc.name.String(), acc.args.String()})
-			assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "tool_call", Data: map[string]any{
+			assistantMsg.Parts[acc.partIndex] = Part{Type: "tool_call", Data: map[string]any{
 				"id": id, "name": acc.name.String(), "input": acc.args.String(),
 				"provider_executed": false, "finished": true,
-			}})
+			}}
 		}
 		if len(toolCalls) > 0 {
 			usedToolThisTurn = true
@@ -473,7 +498,7 @@ loop:
 		if cancelled {
 			fr = "canceled"
 		}
-		assistantMsg.Parts = append(assistantMsg.Parts, Part{Type: "finish", Data: map[string]any{"reason": fr, "time": nowSec()}})
+		requestMetrics.appendFinish(&assistantMsg, fr, time.Now())
 		_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
 		ws.store.FinishMessage(assistantMsg.ID)
 		ws.broker.Publish("message", "updated", assistantMsg)

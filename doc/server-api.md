@@ -1832,17 +1832,31 @@ interface Message {
 
 // ContentPart 是联合类型，通过 type 字段区分
 type ContentPart =
-  | { type: "text"; data: { text: string } }
-  | { type: "reasoning"; data: { thinking: string; signature: string; started_at?: number; finished_at?: number } }
+  | { type: "text"; data: { text: string; model_metrics?: ModelMetrics } }
+  | { type: "reasoning"; data: { thinking: string; signature: string; started_at?: number; finished_at?: number; model_metrics?: ModelMetrics } }
   | { type: "image_url"; data: { url: string; detail?: string } }
   | { type: "binary"; data: { path: string; mime_type: string; data: string } }
-  | { type: "tool_call"; data: { id: string; name: string; input: string; type?: string; finished?: boolean } }
+  | { type: "tool_call"; data: { id: string; name: string; input: string; type?: string; finished?: boolean; model_metrics?: ModelMetrics } }
   | { type: "tool_result"; data: { tool_call_id: string; name: string; content: string; data?: string; mime_type?: string; metadata: string; is_error: boolean } }
-  | { type: "finish"; data: { reason: string; time: number; message?: string; details?: string } }
+  | { type: "finish"; data: { reason: string; time: number; message?: string; details?: string; model_metrics?: ModelMetrics } }
   | { type: "shell_command"; data: { command: string; output: string; exit_code: number } };
+
+// ADMX 源码扩展：每次主模型调用的实测记录，缺失字段表示未观测/接口未返回。
+interface ModelMetrics {
+  started_at_ms: number;
+  first_token_at_ms?: number;
+  finished_at_ms?: number;
+  ttft_ms?: number;
+  generation_ms?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_prompt_tokens?: number;
+}
 ```
 
 **FinishReason 取值**：`end_turn`、`max_tokens`、`tool_use`、`canceled`、`error`、`unknown`
+
+**模型性能与用量**：流式阶段的 `model_metrics` 临时附在首个正文/推理/工具调用 part 上，供 TTFT 即时显示；请求结束后仅保留在 finish part 中，并随原有 parts JSON 持久化。零值是有效观测，缺失不等于零；输入/输出和缓存量来自模型接口，不用会话累计值或文本估算替代。TTFT 从主模型请求开始到首个正文、思考或工具名称/参数增量，`generation_ms` 从该增量到流结束；协议 ID / role / finish 不算首字。多个请求按各自记录汇总，标题等辅助调用不纳入。
 
 ### PermissionRequest 结构
 

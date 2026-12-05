@@ -153,7 +153,7 @@ func agentProxyRequest(a *App, in invokeArgs) (any, error) {
 	return agentJSON(ctx, method, path, body)
 }
 
-// agentSubscribe 启动工作区 SSE 订阅，并把事件以 agent-sse-event 转发到前端。
+// agentSubscribe 等待工作区 SSE 就绪，并把握手错误返回给前端。
 func agentSubscribe(a *App, in invokeArgs) (any, error) {
 	if a.ctx == nil {
 		return nil, fmt.Errorf("桌面宿主尚未就绪")
@@ -163,6 +163,8 @@ func agentSubscribe(a *App, in invokeArgs) (any, error) {
 	if workspaceID == "" {
 		return nil, fmt.Errorf("缺少工作区标识，无法订阅 Agent 事件")
 	}
-	bridge.startSubscription(a, workspaceID, clientID)
+	if err := bridge.startSubscription(a, workspaceID, clientID); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }

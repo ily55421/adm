@@ -35,6 +35,8 @@
 - 视图 `mount` 时 `listen()` 保存 unlisten 句柄，真正 `unmount` 时统一调用以防事件重复绑定（泄漏）。Agent 切到其它底部页面只隐藏并保留实例，不重复初始化或注册监听；返回时补绘消息、更新布局和发送按钮，再读取设置 / 云端模型 / 工具列表以反映其它页面的修改。
 - **Agent 页面**（`src/views/agent.js`）为独立 ESM 视图，由路由 `#/agent` 加载，不再使用 iframe / PTY 终端。
 - Agent 工作区目录右键菜单由 `ws_tree.js` 按需挂载到 `.agent-root`，通过注册的 `open_workdir_folder` 命令打开系统文件管理器；视图 `unmount` 调用 `closeWorkspaceMenu()` 回收菜单与临时全局监听。消息 Markdown 样式使用 `.agent-root .agent-markdown` 隔离，不影响壳层与其它视图。
+- Agent 工作台由 `agent/layout.js` 管理侧栏折叠、工具面板和输入区更多操作；不改工作区/会话/API 归属。Go/Wails SSE 转发统一为 `{workspace_id, data: <服务端事件>}`，前端先注册监听再连接，宿主收到 HTTP 200 后才确认订阅就绪。自然 EOF 通知重连，主动取消不报错；重连后按既有流程重新拉取会话与消息。
+- Agent 设计稿样式集中在 `agent/redesign_styles.js`，导出 CSS 字符串由模板嵌入，仍为零外部资源的静态 ESM。所有外观限定 `.agent-root`，通过已有 `html[data-theme]` 适配浅色/深色，不覆盖全局主题配置。助手卡片只增加独立标题和动作节点，正文/工具的 `[data-pk]` 保持直属消息节点，以兼容现有增量对齐和详情展开状态。
 - 子页面 → 父窗口导航：使用 `location.hash = "#/agent"` 等 hash 路由。
 
 ## Agent server 与多 workspace 并发
@@ -43,4 +45,4 @@
 - **模型列表页类型 TAB**：`src/views/model_list.js` 的 `MODEL_TABS` 是唯一归类入口，按远端 `model_list.json` 的 `model_type` 分桶（`text` / `vision` / `image` / `tts` / `asr`），TAB 按钮的 `data-tab` 与 `MODEL_TABS[].key`、`state.currentTypeFilter` 三者必须一致。`types` 数组里同时写新旧类型名以兼容历史数据；**未匹配到的 `model_type` 一律归入第一个 TAB（`text`）**，所以远端新增类型时不会导致模型在首页「凭空消失」，但要在 `MODEL_TABS` 与 `src/i18n.js` 的 TAB 文案里补上，才能单独成页。当前远端只有 `文本生成` / `视觉多模态理解` / `图片生成模型` / `文本生成语音模型` 四类：其中 `model_images` 有值的模型（图片生成、文本生成语音）走 docker 链路（见 [docker-image-models.md](docker-image-models.md)），`asr`（语音识别）TAB 先占位。
 - **模型列表首屏走缓存**：`model_list.js` 的 `init()` 先 `get_cached_model_list`（纯磁盘读取，不联网）把上次的远程列表画出来，再等 `fetch_model_list` 的联网校验结果覆盖 `S().modelList`。`S().modelList` 只在成功时被覆盖，失败不清空——断网时页面仍显示缓存内容，不出现空列表。缓存内容的落盘与「远程有没有变」（响应原文哈希比对）都在 Rust 侧（见 [rust-backend.md](rust-backend.md)），前端不做 TTL、不做比对。
 - **多 workspace 并发架构**：单 admAgent server 进程支持多个 workspace 同时干活。每个 workspace 有独立的 `AgentCoordinator`/SQLite DB/SSE 转发任务。Rust 后端 `AppState.agent_sessions: HashMap<String, AgentServerSession>` 按 workspace_id 索引各会话，`agent_child` 全局共享子进程，`active_workspace_id` 跟踪当前 tab。前端 `S.workspaces[wsId]` 状态池存各 workspace 的会话/消息/运行状态，切换 tab 时保存当前+恢复目标，不中断旧 workspace 的 agent run。SSE 事件携带 `workspace_id`，前端只处理当前激活 tab 的事件。微信 Bot 跟随当前激活 tab 路由消息。
-- Agent 高速消息路径：`message.updated` 先更新 workspace 内部可变状态，再按帧发布冻结快照；切换 workspace 前会冲刷待发布快照。状态栏会话统计增量维护，历史轮的消息 DOM 在展开时才创建。服务端 `/messages` 仍返回完整历史，分页需 sidecar 契约与实现共同支持。
+- Agent 高速消息路径：`message.updated` 先更新 workspace 内部状态，再按帧发布冻结快照；切换 workspace 和渲染读取消息前会冲刷待发布快照，防止两个帧回调顺序造成末次更新漏绘。节点复用包含消息对象版本，等长内容替换也更新。状态栏统计增量维护，历史轮消息 DOM 在展开时创建。服务端 `/messages` 仍返回完整历史。独立浏览器回归夹具为 `scripts/agent-ui-regression.mjs`，验证静态 ESM 运行行为，Vue 类型检查继续保留。

@@ -8,7 +8,7 @@ import { log, setLogEnabled } from "./agent/log.js";
 import { api } from "./agent/api.js";
 import { generateUUID, isFullyAtBottom, autoResize, $input } from "./agent/utils.js";
 import { updateStatusBar, updateContextUsage, updateSendButton, exitManualScrollMode, startSendSafetyTimer, clearSendSafetyTimer, showError, showWarning, showInfo, showConfirm, showCopyPasteMenu, updateScrollBottomBtn, reportError, showInitProgress, hideInitProgress } from "./agent/ui.js";
-import { loadConversations, selectConversation, toggleOutlinePanel, setOutlinePanelOpen, renderConversationList } from "./agent/session.js";
+import { loadConversations, selectConversation, newConversation, toggleOutlinePanel, setOutlinePanelOpen, renderConversationList } from "./agent/session.js";
 import { renderMessages, syncWorkingIndicator, onAreaScroll, scrollChatToBottom, beginSelectGuard, endSelectGuard, resetSelectGuard } from "./agent/render.js";
 import { sendMessage, cancelCurrentRun, sendMessageWithFiles } from "./agent/send.js";
 import { setupSSEListener, cancelScheduledLoadTools, cancelRunCompleteFallback, cancelDiscardFallback } from "./agent/sse.js";
@@ -28,6 +28,7 @@ import { initPdfBatching, reconcilePdfBatching } from "./agent/pdf_batch.js";
 import { bindDecisionModeEvents, updateDecisionModeUI } from "./agent/decision_mode.js";
 import { bindReasoningSelectorEvents, updateReasoningUI } from "./agent/reasoning.js";
 import { initProjectMemoryUI } from "./agent/memory.js";
+import { bindAgentLayout } from "./agent/layout.js";
 
 // ===== 初始化 =====
 //
@@ -461,8 +462,9 @@ async function handleConfigRestored(ev) {
 function bindEvents() {
   // PDF 批次泵的发送函数注入（send.js 与 pdf_batch.js 互相依赖，用注入避免模块循环）
   initPdfBatching(sendMessageWithFiles);
-  // 工作区树头部「＋」：添加工作目录（新建会话/清除全部已并入树内工作区行的悬停操作）
+  // 工作区树头部「＋」添加目录；新建会话另设侧栏主入口，工作区行保留按目录操作。
   document.getElementById("agent-ws-add").addEventListener("click", addWorkDir);
+  document.getElementById("agent-new-session").addEventListener("click", newConversation);
 
   // 微信消息开关（模型选择旁）：开 = 微信 Bot 消息注入当前打开的会话
   // 只有微信 Bot 服务已启动（state===running）才允许开启；未启动弹提示引导去设置页。
@@ -1003,6 +1005,7 @@ export default {
     console.log("[agent] mount() params:", params);
     root.innerHTML = template;
     bindEvents();
+    S.unlisteners.push(bindAgentLayout(root));
     updateRoundMaxHeight();
     startStallWatchdog();
     window.addEventListener("resize", onResizeUpdateRoundMaxHeight);

@@ -1,13 +1,13 @@
 // 消息渲染（增量 DOM 对齐）与 Todo 列表
 import { t as _t } from "../../i18n.js";
 import { S, store } from "./store.js";
-import { renderMarkdown, formatTime, splitSystemInfo, isFullyAtBottom } from "./utils.js";
-import { updateScrollBottomBtn, reportError, updateSessionStats } from "./ui.js";
+import { renderMarkdown, formatTime, formatTokens, splitSystemInfo, isFullyAtBottom } from "./utils.js";
+import { updateScrollBottomBtn, reportError, updateSessionStats, clipboardWriteText } from "./ui.js";
 import { scheduleMessageOutline } from "./session.js";
 import { undoToRound, syncRoundUndoState } from "./undo.js";
 import { log } from "./log.js";
 import { appendDecisionCard, appendDecisionResult, buildDecisionRawBlock, decisionFromPart, decisionReplayFromText, getActiveDecisionMode, hasDecisionSyntax, parseDecisionResult, stripDecisionControlText, stripDecisionRequestText } from "./decision_mode.js";
-import { collectRoundMetrics, formatRoundTime, formatRoundDuration } from "./round_metrics.js";
+import { collectRoundMetrics, formatRoundTime, formatRoundDuration, formatRoundTTFT } from "./round_metrics.js";
 
 // 读守卫拒绝表示必须重新读取后再试；不是实际执行失败。
 function isReadGuardRetry(result) {
@@ -126,6 +126,9 @@ function flushMarkdownText(pe, st) {
   ref._admMdText = text;
   if (isPlainMarkdownText(text)) pe.textContent = text;
   else pe.innerHTML = renderMarkdown(text);
+  // Markdown 尾随写入会改变高度；自动跟随时同步滚底，避免新正文落在可视区外。
+  var area = document.getElementById("agent-msg-area");
+  if (area && !S.manualScrollMode && !area.closest("[hidden]")) scrollChatToBottom(area);
 }
 
 // ===== 消息渲染 =====
@@ -189,12 +192,18 @@ function partSig(part) {
      (decision ? ":" + decision : "");
 }
 
+// 服务端事件以新消息对象替换旧对象。用对象版本覆盖等长正文/推理/工具参数替换，
+// WeakMap 保留历史消息的缓存，不在每帧扫描或复制全文。
+var messageVersions = new WeakMap();
+var nextMessageVersion = 0;
 // 消息内容签名：变化才触发该消息节点的更新
 function msgSignature(msg) {
+  var version = messageVersions.get(msg);
+  if (!version) { version = ++nextMessageVersion; messageVersions.set(msg, version); }
   if (msg._streaming || !msg.parts || !Array.isArray(msg.parts) || msg.parts.length === 0) {
-    return "c:" + (msg.content || "").length + ":" + (msg.model || "") + ":" + providerDisplayName(msg.provider);
+    return version + ":c:" + (msg.content || "").length + ":" + (msg.model || "") + ":" + providerDisplayName(msg.provider);
   }
-  return "p:" + msg.parts.map(partSig).join(";") + "|" + (msg.model || "") +
+  return version + ":p:" + msg.parts.map(partSig).join(";") + "|" + (msg.model || "") +
     ":" + providerDisplayName(msg.provider) + (msg.created_at || "");
 }
 
@@ -224,16 +233,18 @@ export function renderMessages() {
   if (area.closest("[hidden]")) { stopRoundMetricsTicker(); return; }
   // 拖拽选择期间不写 DOM（见 beginSelectGuard）；抬键后统一补渲染
   if (selectGuardActive) { selectGuardPending = true; return; }
+  store.flushMessageSnapshots();
   var perfT0 = performance.now();
   var prevScrollTop = area.scrollTop;
 
   if (S.messages.length === 0) {
+    updatePinnedMetrics(null);
     // 思考先于首条消息产生（如刚发送、重新挂载对账时）：空态下仍需保留「正在思考」指示器，
     // 否则运行中的指示器被抹掉（切走首页再切回时表现为图标消失）。
     // syncWorkingIndicator 会按 isSending 负责创建/移动/移除，这里只需避免重复重建空态外壳。
     if (!area.querySelector(".empty-state")) {
       var indicator = document.getElementById("agent-working-indicator");
-      area.innerHTML = '<div class="empty-state"><span class="empty-state-icon">🤖</span><span class="empty-state-text">' + _t("开始一个新的对话") + '</span></div>';
+      area.innerHTML = '<div class="empty-state"><span class="empty-state-icon" aria-hidden="true">A</span><span class="empty-state-text">' + _t("从一个想法开始") + '</span><p class="agent-empty-description">' + _t("选择工作区，描述任务。ADMX 会在这里显示回复、思考过程与工具执行记录。") + '</p></div>';
       if (indicator) area.appendChild(indicator); // innerHTML 会清掉旧指示器，运行中需保留
     }
     syncWorkingIndicator(area, null);
@@ -561,9 +572,13 @@ function buildRoundNode(round) {
     var stats = document.createElement("div");
     stats.className = "msg-round-stats";
     stats.setAttribute("aria-label", _t("本轮统计"));
+    var performanceRow = document.createElement("div");
+    performanceRow.className = "msg-round-performance";
+    var recordRow = document.createElement("div");
+    recordRow.className = "msg-round-record";
     [
-      ["start", "发起"], ["end", "结束（记录）"], ["duration", "耗时"],
-      ["tokens", "Token（文本估算）"], ["tools", "工具调用"], ["requests", "模型交互"],
+      ["ttft", "TTFT"], ["speed", "生成速度"], ["tokens", "Token（文本估算）"], ["cache", "缓存命中"],
+      ["start", "发起"], ["end", "结束（记录）"], ["duration", "耗时"], ["tools", "工具调用"], ["requests", "模型交互"],
     ].forEach(function(entry) {
       var item = document.createElement("div");
       item.className = "msg-round-metric";
@@ -575,8 +590,9 @@ function buildRoundNode(round) {
       value.className = "msg-round-metric-value";
       item.appendChild(label);
       item.appendChild(value);
-      stats.appendChild(item);
+      (["ttft", "speed", "tokens", "cache"].includes(entry[0]) ? performanceRow : recordRow).appendChild(item);
     });
+    stats.append(performanceRow, recordRow);
     // 放在 body 后面，折叠消息时仍可查看该轮指标。
     div.appendChild(stats);
   }
@@ -746,34 +762,68 @@ function tickRoundMetrics() {
 }
 function updateRoundMetrics(el, round, isLastRound) {
   var footer = el.querySelector(":scope > .msg-round-stats");
-  if (!footer) return;
+  if (!footer) {
+    if (isLastRound) { updatePinnedMetrics(null); stopRoundMetricsTicker(); }
+    return;
+  }
   var running = isLastRound && !!(S.activeRun || S.queuedRun);
   var queued = isLastRound && !!S.queuedRun;
   var metrics = collectRoundMetrics(round.items, running);
-  var values = {
-    start: formatRoundTime(metrics.startedAt),
-    end: running ? (queued ? _t("排队中") : _t("进行中")) : formatRoundTime(metrics.endedAt),
-    duration: formatRoundDuration(metrics.durationMs),
-    tokens: "~" + metrics.tokens.toLocaleString("zh-CN"),
-    tools: String(metrics.tools), requests: String(metrics.requests),
-  };
   footer.classList.toggle("msg-round-stats-running", running);
-  footer.querySelectorAll("[data-metric]").forEach(function(item) {
-    var metric = item.getAttribute("data-metric");
-    var valueEl = item.querySelector(".msg-round-metric-value");
-    if (valueEl && valueEl.textContent !== values[metric]) valueEl.textContent = values[metric];
-    var hint = metric === "tokens"
-      ? _t("仅估算本轮保存的正文、推理及工具文本；不含重复发送的历史上下文、系统提示词、图片及供应商隐藏 token，不代表实际计费用量。")
-      : metric === "end" || metric === "duration"
-        ? _t("历史结束时间与耗时按本轮最后一条已保存回复的更新时间计算；运行中耗时含等待时间。") : "";
-    if (item.title !== hint) item.title = hint;
-  });
+  updateMetricDisplay(footer, metrics, running, queued);
   if (isLastRound) {
+    updatePinnedMetrics(metrics);
     if (running) {
       roundMetricsTarget = { el: el, round: round, convId: S.currentConvId };
       if (!roundMetricsTimer) roundMetricsTimer = setTimeout(tickRoundMetrics, 1000);
     } else stopRoundMetricsTicker();
   }
+}
+
+// 输入框下的常驻栏只映射当前会话末轮，复用历史统计的格式与口径。
+function updatePinnedMetrics(metrics) {
+  var pinned = document.getElementById("agent-performance-metrics");
+  if (pinned) updateMetricDisplay(pinned, metrics, false, false);
+}
+
+function updateMetricDisplay(container, recorded, running, queued) {
+  var metrics = recorded || collectRoundMetrics([], false);
+  var tokenLabel = !recorded ? _t("Token") : metrics.actualTokens == null ? _t("Token（文本估算）") : metrics.usageComplete ? _t("Token（实际）") : _t("Token（已返回）");
+  var values = {
+    start: formatRoundTime(metrics.startedAt),
+    end: running ? (queued ? _t("排队中") : _t("进行中")) : formatRoundTime(metrics.endedAt),
+    duration: formatRoundDuration(metrics.durationMs),
+    ttft: formatRoundTTFT(metrics.ttftMs),
+    speed: metrics.tokensPerSecond == null ? "—" : metrics.tokensPerSecond.toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + " tok/s",
+    tokens: !recorded ? "—" : (metrics.actualTokens == null ? "~" : "") + formatTokens(metrics.actualTokens == null ? metrics.tokens : metrics.actualTokens),
+    cache: metrics.cacheHitRate == null ? "—" : (metrics.cacheHitRate * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + "%",
+    tools: String(metrics.tools), requests: String(metrics.requests),
+  };
+  var labels = { ttft: "TTFT", speed: _t("生成速度"), tokens: tokenLabel, cache: _t("缓存命中") };
+  container.querySelectorAll("[data-metric]").forEach(function(item) {
+    var metric = item.getAttribute("data-metric");
+    var valueEl = item.querySelector(".msg-round-metric-value");
+    if (valueEl && valueEl.textContent !== values[metric]) valueEl.textContent = values[metric];
+    var labelEl = item.querySelector(".msg-round-metric-label");
+    if (metric === "tokens" && labelEl && labelEl.textContent !== tokenLabel) labelEl.textContent = tokenLabel;
+    if (labels[metric]) item.setAttribute("aria-label", labels[metric] + " " + values[metric]);
+    var hint = "";
+    if (metric === "tokens") {
+      hint = tokenLabel + "：" + (metrics.actualTokens == null
+        ? _t("接口未返回本轮实际用量；这里只估算保存的正文、推理及工具文本，不代表实际计费用量。")
+        : _t("已返回调用的实际输入 / 输出 Token：") + metrics.promptTokens.toLocaleString("zh-CN") + " / " + metrics.completionTokens.toLocaleString("zh-CN") + "；" + metrics.usageRequests + "/" + metrics.requests + _t(" 次模型调用。包含各次请求重复发送的上下文，不含标题等辅助请求。"));
+    } else if (metric === "ttft") {
+      hint = _t("本轮首次主模型请求开始到首个正文、思考或工具参数增量的时间；不含排队与工具执行。没有历史实测数据时显示 —。");
+    } else if (metric === "speed") {
+      hint = _t("本轮实际输出 Token ÷ 各次请求从首个可见增量到流结束的总时长；不含首字等待与工具执行。任一调用用量或耗时缺失时显示 —。");
+    } else if (metric === "cache") {
+      hint = _t("本轮各次请求的缓存输入 Token ÷ 总输入 Token；接口明确返回 0 时显示 0%，任一调用缺少缓存统计时显示 —。");
+    } else if (metric === "end" || metric === "duration") {
+      hint = _t("历史结束时间与耗时按本轮最后一条已保存回复的更新时间计算；运行中耗时含等待时间。");
+    }
+    if (!recorded) hint = _t("当前会话尚无对话记录。");
+    if (item.title !== hint) item.title = hint;
+  });
 }
 
 // 应用轮的展开/折叠状态与标题文案。
@@ -982,9 +1032,66 @@ function buildMessageNode(msg, key, callResultMap, allowDecision, decisionCardKe
     meta.textContent = metaParts.join(" · ");
     div.appendChild(meta);
   }
+  if (role === "assistant" && !msg._error) decorateAssistantMessage(div, msg, key);
 
   /** @type {any} */ (div)._admStruct = msgStructSig(msg, role, callResultMap);
   return div;
+}
+
+// 只增加消息外观节点；part 仍直属 .msg，保持增量对齐与 details 身份。
+function decorateAssistantMessage(message, msg, key) {
+  var hasText = !!message.querySelector(":scope > .agent-answer-content");
+  var hasDecision = !!message.querySelector(":scope > .msg-decision");
+  if (!hasText && !hasDecision) { message.classList.add("agent-activity-message"); return; }
+  var heading = document.createElement("div");
+  heading.className = "agent-message-header";
+  var avatar = document.createElement("span");
+  avatar.className = "agent-assistant-avatar";
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z"/><path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z"/></svg>';
+  var identity = document.createElement("strong");
+  identity.className = "agent-assistant-identity";
+  identity.textContent = _t("ADMX 助手");
+  heading.append(avatar, identity);
+  if (msg.model || msg.provider) {
+    var model = document.createElement("span");
+    model.className = "agent-assistant-model";
+    model.textContent = msg.model || providerDisplayName(msg.provider);
+    heading.appendChild(model);
+  }
+  message.prepend(heading);
+  if (!hasText) return;
+  var actions = document.createElement("div");
+  actions.className = "agent-message-actions";
+  var copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "agent-message-copy";
+  copy.setAttribute("aria-label", _t("复制回复"));
+  copy.title = _t("复制回复");
+  copy.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+  var label = document.createElement("span");
+  label.textContent = _t("复制");
+  copy.appendChild(label);
+  copy.addEventListener("click", async function(event) {
+    event.preventDefault(); event.stopPropagation();
+    // 流式更新会替换 Store 消息对象，点击时读取最新快照。
+    store.flushMessageSnapshots();
+    var latest = S.messages.find(function(item) { return item && String(item.id) === String(key); }) || msg;
+    var partText = Array.isArray(latest.parts) ? latest.parts.filter(function(part) { return part && part.type === "text"; }).map(function(part) { return part.data && part.data.text || ""; }).join("\n\n") : "";
+    var text = latest._streaming && latest.content ? latest.content : partText || latest.content || "";
+    var state = textDecisionState(text, "assistant");
+    text = state.replay ? stripLegacyDecisionReplay(state.replay) : stripDecisionRequestText(text);
+    if (!text || state.decision) return;
+    copy.disabled = true;
+    try {
+      await clipboardWriteText(text);
+      label.textContent = _t("已复制");
+      setTimeout(function() { if (label.isConnected) label.textContent = _t("复制"); }, 1500);
+    } catch (error) { reportError(error, { prefix: _t("复制失败: ") }); }
+    finally { copy.disabled = false; }
+  });
+  actions.appendChild(copy);
+  message.insertBefore(actions, message.querySelector(":scope > .msg-meta"));
 }
 
 // 就地更新消息节点（结构未变时只更新文本，保住 <details> 身份使流式期间可点开/收起）
@@ -1174,6 +1281,13 @@ function stripLegacyDecisionReplay(replay) {
 // 把一段正文渲染进容器：决策结果画卡片；旧版重放标记（模型照抄的痕迹）只去掉标记与 JSON、
 // 保留前后文字。其余文字照常按 markdown 渲染。流式消息（msg.content）与文本 part 共用。
 function renderTextBody(container, text, role, allowDecision) {
+  if (role === "assistant" && container.classList.contains("msg")) {
+    var bodyRoot = document.createElement("div");
+    bodyRoot.className = "msg-text agent-answer-content";
+    renderTextBody(bodyRoot, text, role, allowDecision);
+    if (bodyRoot.childNodes.length) container.appendChild(bodyRoot);
+    return container;
+  }
   var st = textDecisionState(text, role);
   var body = st.replay ? stripLegacyDecisionReplay(st.replay)
     : (allowDecision ? stripDecisionControlText(text) : stripDecisionRequestText(text));
@@ -1203,7 +1317,7 @@ function buildPartElement(part, partIdx, role, msgKey, msgEl, thinkingOpen, resu
 
     case "text":
       var textDiv = document.createElement("div");
-      textDiv.className = "msg-text";
+      textDiv.className = "msg-text" + (role === "assistant" ? " agent-answer-content" : "");
       var rawText = partData.text || "";
       if (role === "user") {
         // 服务端在用户消息末尾注入 <system_info> 附件读取引导：不直接展示原始标签文本，
