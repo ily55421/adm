@@ -36,6 +36,8 @@
 | --- | --- |
 | [`doc/frontend-architecture.md`](doc/frontend-architecture.md) | Go/Wails/Vue 迁移阶段、现有 SPA 业务 UI 基线、旧 Tauri IPC 与多 workspace 架构 |
 | [`doc/frontend-agent-conventions.md`](doc/frontend-agent-conventions.md) | Agent 视图错误处理、自动续跑、假完成检测、拖拽保护、每轮撤销入口、轮级对话记录大纲、同目录多会话并行（前台状态模型） |
+| [`doc/agent-browser-and-render-research.md`](doc/agent-browser-and-render-research.md) | StepCode/Croli 静态调研、长会话渲染基准与首版插件面板实施记录 |
+| [`doc/embedded-browser-workspace.md`](doc/embedded-browser-workspace.md) | Windows 真实 WebView2 内嵌浏览器、多标签/导航、自动化共用页面、隔离与实机验证 |
 | [`doc/attachments.md`](doc/attachments.md) | 剪贴板粘贴（三平台差异）与 PDF 分批转图 |
 | [`doc/rust-backend.md`](doc/rust-backend.md) | 旧 Rust 命令地图、应用自升级、下载链路、VC++ / Vulkan 运行库预检、平台差异 |
 | [`doc/docker-image-models.md`](doc/docker-image-models.md) | 图片生成 / 文本生成语音模型的 Docker 部署链路、按模型类型区分的端口与挂载、取消与清理、模型页加载顺序 |
@@ -43,6 +45,10 @@
 | [`doc/admAgent-context-compaction-flow.md`](doc/admAgent-context-compaction-flow.md) | 压缩机制全流程：触发路径、参数派生、Summarize 13 步、取回通路、熔断与日志、审核风险点 |
 | [`doc/agent-settings.md`](doc/agent-settings.md) | Agent 设置项、推理强度与思考开关、云端模型 `can_reason`、开关写入链路 |
 | [`doc/source-agent-server.md`](doc/source-agent-server.md) | ADMX 源码 Agent server 的构建、配置缓存、job_output、LSP、推理档位降级边界 |
+| [`doc/step-code-admx-server-performance-plan.md`](doc/step-code-admx-server-performance-plan.md) | Step-Code 与 ADMX 服务端性能/稳定性差异、功能明细及分阶段优化方案 |
+| [`doc/step-code-admx-server-performance-plan-v2.md`](doc/step-code-admx-server-performance-plan-v2.md) | 同上主题的**源码取证细化版**：Step-Code 逐文件行号证据、ADMX 逐项差异、可实施功能规格与验收用例 |
+| [`doc/step-code-admx-server-performance-implementation.md`](doc/step-code-admx-server-performance-implementation.md) | v2 实施状态、流终态/watchdog/安全重试、保存失败、编码基准与验证范围 |
+| [`doc/admx-handoff-2026-12-05.md`](D:/code/adm/doc/admx-handoff-2026-12-05.md) | 本会话交接：浏览器与服务端成果、验证证据、产物身份、未打包边界及接手注意事项 |
 | [`doc/build-and-release.md`](doc/build-and-release.md) | Go 1.26.4/Wails 构建、`server/` 源码 sidecar、平台产物与 CI 发布链路 |
 | [`doc/server-api.md`](doc/server-api.md) | admAgent HTTP API（服务端权威文档） |
 | [`doc/adm-server-embedded.md`](doc/adm-server-embedded.md) | **已冻结**：原生 desktop/internal/server 内嵌还原成果；服务端能力留档参考，非交付物 |

@@ -8,6 +8,7 @@
 - `desktop-go/frontend/` 的 Vue 3 验证页保留但不再进入打包链路；打包使用 `src/` 完整业务界面。本文后续 Tauri IPC/视图说明记录该业务基线的契约，Go 命令层逐项迁移，未迁移命令在界面返回显式错误。
 - Agent server 仍是独立本地子进程，经 named pipe / Unix socket 提供 HTTP/SSE；新 Go 宿主仅管理自己启动的进程，共享实例只复用。迁移过程不得把 Agent server 合并进 GUI 进程。
 - macOS/Linux 宿主 app data 使用用户应用数据目录，Windows 宿主使用 `%LOCALAPPDATA%\\ADMX`；Agent 配置目录仍为 Windows `%LOCALAPPDATA%\\admAgent`、其它平台 `~/.config/admAgent`。模型/资源 base dir 在 Windows 使用用户 home，在 macOS/Linux 与 app data 目录一致（沿用旧 Tauri `get_base_dir()` 语义）。
+- Agent 插件面板由 `agent/plugin_panel.js` 统一分发 Skill/LSP/MCP/会话/浏览器页签。Windows 浏览器使用 `browser_workspace` 创建独立 WebView2 原生子视图，支持真实网页交互、多标签、导航、查找、缩放和本地文件预览；宽屏可调宽/最大化，窄屏全高浮层。`browser_automation` 操作同一标签，不再启动 headless 副本。网页没有 Wails/Tauri 桥，profile 按工作区隔离；原生显隐与 DOM 弹窗/工作区切换同步。契约与验证见 [embedded-browser-workspace.md](embedded-browser-workspace.md)；尚未注册为 Agent server 模型工具，非 Windows 平台显式返回不支持。
 
 ## 旧版 Tauri 前端与 IPC 基线
 ---
@@ -46,3 +47,4 @@
 - **模型列表首屏走缓存**：`model_list.js` 的 `init()` 先 `get_cached_model_list`（纯磁盘读取，不联网）把上次的远程列表画出来，再等 `fetch_model_list` 的联网校验结果覆盖 `S().modelList`。`S().modelList` 只在成功时被覆盖，失败不清空——断网时页面仍显示缓存内容，不出现空列表。缓存内容的落盘与「远程有没有变」（响应原文哈希比对）都在 Rust 侧（见 [rust-backend.md](rust-backend.md)），前端不做 TTL、不做比对。
 - **多 workspace 并发架构**：单 admAgent server 进程支持多个 workspace 同时干活。每个 workspace 有独立的 `AgentCoordinator`/SQLite DB/SSE 转发任务。Rust 后端 `AppState.agent_sessions: HashMap<String, AgentServerSession>` 按 workspace_id 索引各会话，`agent_child` 全局共享子进程，`active_workspace_id` 跟踪当前 tab。前端 `S.workspaces[wsId]` 状态池存各 workspace 的会话/消息/运行状态，切换 tab 时保存当前+恢复目标，不中断旧 workspace 的 agent run。SSE 事件携带 `workspace_id`，前端只处理当前激活 tab 的事件。微信 Bot 跟随当前激活 tab 路由消息。
 - Agent 高速消息路径：`message.updated` 先更新 workspace 内部状态，再按帧发布冻结快照；切换 workspace 和渲染读取消息前会冲刷待发布快照，防止两个帧回调顺序造成末次更新漏绘。节点复用包含消息对象版本，等长内容替换也更新。状态栏统计增量维护，历史轮消息 DOM 在展开时创建。服务端 `/messages` 仍返回完整历史。独立浏览器回归夹具为 `scripts/agent-ui-regression.mjs`，验证静态 ESM 运行行为，Vue 类型检查继续保留。
+- 未变化历史轮的统计 DOM 与已展开正文按消息对象身份复用；工作区/会话、决策模式和供应商列表变化使正文缓存失效。运行中末轮继续计时，每轮撤销按钮仍核对当前运行态。实际基准入口 `runAgentRenderBenchmark()` 与缓存回归 `runAgentPerformanceRegressions()` 位于业务夹具。

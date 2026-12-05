@@ -15,6 +15,7 @@
 - **任务清单未完成提示**（`sse.js` run_complete 收尾）：`action.kind === "ok"` 且 `run_complete.incomplete_todos > 0` 时弹常驻 `showNotice(..., "warn", true)`「任务清单还有 N 项未完成，本轮已结束；可发送"继续"让模型收尾」。`todos` 面板按会话快照渲染（`renderTodos`），服务端未回写完成态时面板就是 0/N——这类"终稿说做完了、清单还全没勾"的矛盾必须靠该提示暴露，不要在前端按终稿正文自动把清单改成完成。清单是会话累积的，旧清单未清掉时后续每轮都会再次触发，提示节点用 `todosNoticeEl` 复用改写文案（节点被 `clearErrorNotices` 清掉后自动重建），否则每轮会叠一条相同黄条。
 - **自动续跑进度判定**（`autocontinue.js` `maybeAutoContinue(data, runStats)`）：本轮有 edit/write/bash 等实质副作用工具**成功落地**（`runStats.sideEffectSuccess > 0`）视为有进展、不计无进展，避免"模型在干活但没标 todos"被误熔断。
 - **工具卡状态跟随结果**（`render.js` 的 `toolStatusSuffix`）：`is_error` 的 tool_result 到达后摘要显示「(失败)」并标红，而不是「(已完成)」。旧版只看 `finished`，于是被 `stale_read` 守卫拒绝的编辑卡片写着"已完成"、正文却是红色错误，用户只能自己判断哪一半是真的。
+- **保存失败收尾**：`run_complete.persist_error` 是非致命保存标记，仍注销该轮运行。前端显示常驻复制提示，跳过本次数据库刷新；Store 将对应消息标 `_persistError`，`setMessagesKeepPending` 对同一会话/同 ID 优先保留该内存快照，覆盖运行期间已发出的迟到刷新。该标记不发送给模型，不保留其他会话消息，不承诺应用重启后恢复。仅 `persist_degraded` 表示 checkpoint 曾连续失败、最终已保存，显示恢复提示。`runAgentReliabilityRegressions()` 覆盖终态字段兼容、界面收尾、回复保留与迟到刷新合并。
 
 ## 运行态交互约定
 
@@ -37,6 +38,9 @@
   - **目录右键菜单**：右键目录行（或聚焦后按 `Shift+F10` / 菜单键）显示真实目录路径与「打开文件夹」，经 Tauri `open_workdir_folder` 打开对应文件夹；不切换工作区、不创建会话。菜单位置限制在窗口内，Esc、Tab、点击外部、滚动、失焦、窗口缩放及视图卸载均清理菜单和监听；失败走 `reportError`。
   - **树刷新与可读性**：目录/会话行的操作按钮始终占位，仅改变透明度，避免悬停挤压标题；会话有缩进引导线和完整标题提示。按目录、会话标题、当前选择及运行态计算渲染签名，无变化保留 DOM，有变化保留树滚动位置及目录/会话行焦点。Enter/空格支持展开目录与选择会话。
   - **会话工作台布局**：以 `admx-ui-redesign.html` 的视觉设计为基准，使用细边框侧栏、66px 面包屑标题栏、蓝色用户气泡与助手回复卡片。侧栏默认 264px，窗口 ≤1023px 时 232px、≤760px 时 208px，≤560px 为可关闭的覆盖式导航；顶部按钮保留折叠偏好 `admx_agent_sidebar_collapsed_v1`，窄屏支持外点/Esc/选择会话后收起。工具列表位于右上「工具与扩展」，Skill/LSP/MCP/会话页签保留原 ID、数据与事件归属；工具和大纲互斥，关闭后焦点返回。正文、清单与输入区统一到最大 850px；模型/推理/决策/技能与发送分组，压缩、项目记忆、微信保留在「更多」。输入框下常驻本轮性能与上下文用量；快捷键通过输入框的无障碍说明保留。`redesign_styles.js` 的全部主题变量限定于 `.agent-root`，浅色沿用设计稿蓝白配色，深色与 sepia 保持可读，不修改用户全局主题配置；设置、记忆与 MCP 弹窗位于该根内以继承配色。原有任务清单、折叠、撤销和统计继续可用。
+  - **右侧插件面板**：Skill/LSP/MCP/会话/浏览器共用 `.agent-body` 中与 `.agent-main` 平级的 `#agent-tools-section`。普通工具 ≥1100px 独立占位，更窄为外点关闭的浮层；浏览器宽屏约占 48%，支持拖动/键盘调宽和最大化，窄屏全高。页签方向键/Home/End 同步焦点与 aria-selected；`activateToolsTab` 派发 `agent-tools-tab-activated`，保留 MCP 保存后的切换。Esc 优先关闭查找/菜单，再关闭面板并返回入口焦点。
+  - **真实内嵌浏览器**：`browser.js` 通过 `browser_workspace` 维护标签、导航和原生空视口的位置。网页由 Windows WebView2 渲染并接受鼠标键盘，截图只放在折叠「页面工具」。`browser_automation` 按 workspaceId/tabId 操作相同页面；前端按工作区切换代数、操作令牌及当前标签/地址丢弃迟到结果，页面和控制台文本仅用 textContent。profile 保留在独立工作区目录；关闭面板隐藏页面，关闭最后标签或应用退出释放原生运行资源。完整契约见 [embedded-browser-workspace.md](embedded-browser-workspace.md)。
+  - **原生显隐与错误恢复**：ResizeObserver、窗口/滚动和可见性事件合并同步布局，全局 sequence 拒绝迟到布局。切换工具页/工作区、离开 Agent、打开应用模态层或覆盖网页的菜单时隐藏原生视图，防止 Windows 子窗口盖住 DOM。普通元素操作错误保留网页与输入；报错后查询同一工作区状态恢复控件。导航加载状态由原生 NavigationId 事件配对，慢导航不以旧文档就绪冒充完成。
 
 - **助手回复卡片**：`render.js` 在实际助手正文上添加 `.agent-message-header`（助手标识、真实模型标签）与 `.agent-answer-content`；仅工具/思考消息标记 `.agent-activity-message`，继续使用原有可展开详情。新增外观节点不包裹 `[data-pk]`，part 必须仍直属 `.msg`，保证流式正文、工具参数与结果能原位更新，用户展开的 details 不因装饰节点丢失。
 - **复制回复**：卡片底部 `.agent-message-copy` 在点击时先冲刷待发布的 Store 快照，再取当前消息的最新正文，兼容 `parts[].data.text` 和旧格式 `content`；复用 `clipboardWriteText` 的浏览器剪贴板与原生降级。只复制正文，不拼入工具输入/输出；错误走 `reportError`，成功反馈短暂显示「已复制」。
@@ -55,6 +59,7 @@
   - **固定性能底栏**：输入框下方的 `#agent-performance-metrics` 位于消息滚动区外，常显当前会话最新一轮的 TTFT、生成速度、Token 和缓存命中率；消息滚动和轮次折叠不改变其位置。与轮级记录共用 `updateMetricDisplay`，流式、收尾、历史重新载入、会话/工作区切换均随 `renderMessages` 同步；新一轮不沿用上一轮值，空会话四项均显示 `—`，旧历史 Token 继续带 `~`，悬停与无障碍名称说明实际/估算/部分用量的口径。窄窗口允许整项换行，上下文用量仍在同一底栏。
 - **增量更新**：轮级 Token 等指标继续按不可变消息对象用 WeakMap 缓存；会话级工具调用 / assistant 轮次计数改由 `store.js` 按消息变更增量维护，全量消息刷新时重算。每秒仅更新末轮统计节点，不重绘正文、不自动滚底，拖拽选区期间暂停 DOM 写入；运行结束、空消息、切会话或 `resetSelectGuard`（视图卸载）时停止计时器。
 - **历史轮按需渲染**：折叠历史轮保留标题与轮级统计，卸载其中的消息 DOM（运行中的“正在工作”指示器保留）；标题点击或右侧大纲跳转时才用最新轮数据构建消息节点，右键折叠同样回收节点。该优化减少长会话常驻 DOM，但 `/messages` 仍按现有接口加载完整历史，不代表服务端分页已实现。
+- **历史轮缓存失效**：`render.js` 按轮保留上次消息对象列表；历史指标在所有消息身份均未变化且非运行时跳过 DOM 工作，末轮仍映射到固定栏。展开正文另外校验工作区、会话、决策模式与供应商列表引用，避免切换和等长内容替换漏刷。展开/折叠和撤销状态不因统计缓存跳过；撤销每次渲染仍检查本会话/其它会话运行中与 undoInFlight。`runAgentPerformanceRegressions()` 检查历史 DOM 不重复写入、历史消息替换和并行运行撤销状态。
 - **撤销入口挂在每个对话容器上**（`src/views/agent/undo.js` + `render.js` 的 `buildRoundNode`）：标题栏的那个「撤销上一轮对话」按钮已删除，改为每轮 `.msg-round-header` 右侧一个 `↶`（`.msg-round-undo`）——点它撤销**这一轮及其之后的所有轮次**（跨轮撤销）。服务端 `POST .../undo` 支持可选 `anchor`（该轮起始 user 消息 ID），桌面端**一次调用**带 anchor 完成跨轮回滚；不带 anchor 退回「只回滚最后一轮」（TUI `ctrl+b`）。成功后 `selectConversation` 重拉会话。特殊状态与文案约束：
   - **运行中置灰（不设 `disabled`）**：`S.activeRun`/`S.queuedRun`（本会话在跑或排队）与「同工作区其它会话在跑」都让按钮加 `.msg-round-undo-blocked` 置灰（服务端 undo 是整仓库回滚，会连带回滚别人的改动/提交）；置灰只是视觉提示，点击由 `undoToRound` 重新判定 `undoBlockReason()` 并 `showWarning` 给出原因。**不要改回 `btn.disabled`**：禁用态 `<button>` 收不到指针事件，`title` 不弹、点击也不触发，用户只会看到一个没有解释的死按钮；而且按钮状态只在消息渲染（`applyRoundState`）时重算，运行态在别处变化（如同工作区其它会话结束）时不重渲染，禁用态会一直留着，把入口锁死。**手动取消（停止）后按钮才恢复可用**——这是"发错提示词"的标准修复路径：停止 → 点该轮 `↶`。
   - **跨轮撤销的精度边界**：文件回退依赖服务端保留的**每轮快照**（`options.undo_checkpoints`，默认 10，上限 100；`internal/undo` 的 `DefaultMaxCheckpoints`），快照按整树还原，所以超出保留窗口的更早轮次只能回滚对话记录、文件改动可能残留；确认文案里明确写出这条，不要让用户以为文件一定回退了。多段告警用 `\n\n` 分段（`.permission-body` 已设 `white-space: pre-line`，否则挤成一段）。
@@ -72,3 +77,4 @@
 - **SSE 监听先于连接**：先注册 `agent-sse-event` / `agent-sse-error`，再等待宿主订阅握手；缺少 `workspace_id` 的事件拒绝写 Store。宿主转发契约为 `{workspace_id, data: {type, payload}}`，工作区不能从当前选择猜测，后台消息只更新所属状态池。
 - **浏览器回归**：运行 `node scripts/agent-ui-regression.mjs`，打开输出的本地地址，在控制台执行 `await runAgentRedesignRegressions()`（包含原 `runAgentRegressions()`）；夹具使用真实业务模板、Store、SSE 与渲染模块和合成消息，覆盖同帧末次增量、等长替换、Markdown 尾段、选择保护、后台工作区隔离、侧栏/工具/更多操作，以及卡片 part 直属关系、复制最新正文/旧格式正文和工具详情节点复用。`showDesignPreview('light')` / `showDesignPreview('vscode')` 用于查看完整主题样例。不调用真实配置或模型，剪贴板检查使用模拟写入；该检查补充 Vue `pnpm typecheck`，后者不覆盖静态 ESM 的运行行为。
 - **统计回归**：`node --test scripts/round-metrics.test.mjs` 覆盖完整/部分/缺失用量、真实零、加权速度与命中率、流式 TTFT、重载保持及旧历史估算；浏览器夹具补充记录行、折叠、历史消息重新加载、固定底栏的滚动位置、最新轮次映射和切会话清空检查。
+- **面板回归与性能测量**：夹具执行 `runAgentPluginRegressions()`，模拟 browser_workspace 状态事件与布局，覆盖多标签/历史/快捷键/显隐遮挡、迟到工作区与标签响应和工具错误恢复；mock 不替代 `desktop-go/browser_workspace_windows_test.go` 的真实 WebView2 集成与确切生产 EXE 的鼠标键盘操作。`runAgentRenderBenchmark()` 继续测量真实模板首次创建及 21 次末条更新。测试使用有界条件等待；包含点击的等待条件须先检查请求是否已发出，不能在等待 helper 二次求值时重复操作或把运行态误判为失败。

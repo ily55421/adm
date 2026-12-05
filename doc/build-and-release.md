@@ -30,6 +30,8 @@
 ## 平台产物
 
 - Windows x64：`desktop-go/build/bin/ADMX.exe` 与 `desktop-go/build/bin/ADMX-amd64-installer.exe`（NSIS）。本机缺少 `makensis` 时只能验证主程序，不能声称已生成安装器。
+- 2026-12-05 服务端可靠性交付：`desktop-go/build/bin/ADMX-reliability-windows-amd64/ADMX.exe`（31,788,032 字节，SHA-256 `CBB2171E0AE052830749E0FF1FAA31811E4DC1054BD049BC67C240BDCB0CF02A`）与同名 ZIP（13,100,022 字节，SHA-256 `21538B93086A9A9C4FD3E986F40FD72CC64ECEA9C30583E98F7A621E827C0E28`）。内嵌源码 sidecar SHA-256 为 `A168A90ED0E8B425C9A36676C6ACDDBD61C4B0418FA886D4EA9D5F46D1024401`；确切 EXE 已在隔离数据目录完成流式正文、保存失败收尾和原生 WebView2 页面验证。
+- 2026-12-05 真实采样策略与 F6 交付：`desktop-go/build/bin/ADMX-reliability-p2-windows-amd64/ADMX.exe`（31,795,200 字节，SHA-256 `1BC327B2813E79B9C4316AEEDCB55575B69A78EBBC5EAC392B4B985D9FCCD79D`）与同名 ZIP（13,104,022 字节，SHA-256 `52F2FDAC822B24A9F8CF9B22361D4EEE75F67166ED99F54B54550A3D33DBE565`）。内嵌 sidecar SHA-256 为 `3CCD15FE88186E75AC8AD0BBC7BBF3C7E793E3D9C517D71464B8688A0BB7755F`；包含 30s/60s/30s 超时、严格终态、暂态重试 1 和 F6 容量 2/队列 32。
 - Windows 安装器使用**用户级**安装范围（`-installscope user`）：装到 `%LOCALAPPDATA%\Programs\ADMX`，快捷方式写入当前用户桌面与开始菜单，会覆盖桌面同名的旧版 `ADMX.lnk`。Wails 默认的机器级安装只写公共桌面，用户桌面会残留指向旧版 Tauri 的图标；旧 Tauri 进程窗口隐藏时，表现就是“点图标没有任何界面”。
 - macOS arm64：CI 使用 `macos-15` runner 构建 `desktop-go/build/bin/ADMX.app`，并在构建前校验原生 `arm64`、Go host 架构和 Xcode command line tools；随后压缩为 `ADMX-darwin-arm64.zip`。runner 配置已核对，但 CI 尚需真实运行。签名脚本只做 ad-hoc 签名/隔离属性处理，不等同于 Developer ID 公证。
 - Linux x64：`desktop-go/build/bin/ADMX-linux-amd64`；CI 以 `ADMX-linux-amd64.tar.gz` 交付。Wails v2.17.1 当前链路不生成 deb/AppImage，因此不承诺这两种格式。
@@ -41,6 +43,7 @@
 - 构建器：`go test ./cmd/build -count=1`
 - Vue：`pnpm typecheck`
 - Agent server：在 `server/` 执行 `go test ./... -count=1`
+- Windows 内嵌浏览器：设置 `ADMX_EMBEDDED_BROWSER_TEST=1` 后在 `desktop-go/` 执行 `go test ./... -count=1`，另执行 `go test -race . -run '^Test(BrowserWorkspace|IsolatedInstance)' -count=1`。真实 WebView2 集成使用 httptest 页面、自有测试窗口和临时 profile；`ADMX_BROWSER_TEST=1` 仅额外运行保留的 headless/CDP 底层协议回归。交付浏览器使用 WebView2 Runtime，无须安装独立 Chrome/Edge 主程序。实机验证可设置 `ADMX_TEST_INSTANCE` 并隔离应用目录，由测试后缀隔离锁和 Windows 管道；默认启动契约不变。
 - Windows 主程序可用 `go run ./cmd/build build windows/amd64` 验证；NSIS 安装器须运行 `go run ./cmd/build nsis` 并检查安装器文件。
 
 ## 迁移边界
@@ -50,6 +53,7 @@
 - Agent 事件流（`agent_subscribe_events`）必须先用 `http.ReadResponse` 解码服务端的 **chunked** SSE，再逐行提取 `data:`；直接裸读原始流会把 chunk 长度行夹进事件正文，长事件被截断后整条丢失，界面表现为服务端已完成却永远停在“正在工作”。回归测试见 `desktop-go/sse_test.go`（含跨 chunk 边界与真实管道路径）。
 - SSE 转发必须携带订阅时捕获的工作区 ID：`{workspace_id, data: <服务端事件>}`。`agent_subscribe_events` 最多等待 10 秒拿到 HTTP 200 才返回成功，前端先注册监听再调用；服务端自然 EOF 触发 `agent-sse-error` 并重连，主动取消不触发重连。`desktop-go/agent_sse_test.go` 覆盖工作区信封、握手就绪、拒绝/超时、EOF 与取消，使用 `httptest` 和内存流，不接真实用户服务。
 - Windows 免安装 ZIP 包含 `ADMX.exe`、`README.txt` 与 `SHA256SUMS.txt`；前端和源码 sidecar 内嵌，仍需要 WebView2 Runtime。免安装包沿用 `%LOCALAPPDATA%` 数据目录；验证时使用 scratch 内隔离数据和独立管道，包内不带用户配置。多个路径共用单实例锁，更新验证必须核对实际运行 EXE 路径，避免第二次启动仅唤醒旧窗口。
+- 右侧插件面板与浏览器随 `src/` 和 Go 宿主内嵌；Windows 使用独立 WebView2 原生子视图，支持多标签真实网页交互，自动化共用可见标签，没有 Node/Playwright 运行时依赖。具体边界见 [embedded-browser-workspace.md](embedded-browser-workspace.md)。若已有程序运行在 `build/bin` 下，Wails `-clean` 会清空该目录；验证应临时指定独立 `build:dir` 并恢复配置，保护旧运行包。
 - `desktop-go/frontend/` 的 Vue 3 验证页仍保留在仓库（类型检查照跑），但不再进入打包链路；打包使用 `src/` 业务界面。
 - 历史 `src-tauri/` bundle 规则、Linux deb/AppImage 依赖和旧 sidecar 路径不属于当前 Go 构建链；迁移未完成前保留作参考，不由新入口调用。
 - `doc/admx-server-baseline.json` 是旧官方二进制历史快照，不代表当前源码 Agent server 的构建或安装证据；当前桌面构建仅依赖 `server/` 与 Go module 文件。

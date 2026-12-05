@@ -12,7 +12,7 @@
 
 - 当前源码 server 以 `adm-binaries/.../admAgent_0.4.9_Windows_x86_64/admAgent.exe`（`v0.4.9+dirty`，revision `690dd178`）为对齐目标；llama.cpp 部分排除。
 - 最新 82 步隔离 HTTP 差分为 `differences=0 order-only=4 whitelisted=2`；它只覆盖公开场景，不证明内部能力等价。详见 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md)。
-- 工具目录与 system prompt 模板由 0.4.9 fake LLM 抓包生成；单轮请求的完整 system content 在路径归一化后与原版 14,227 字符逐字符一致。8 轮两侧均为 27 个模型请求/26 个工具；原版 context 文件及 durable memory 数组顺序跨运行会变化，源码不假定其固定顺序。主请求包含 Rail 3 查询改写、todo reminder 与无工具 nudge。
+- 工具目录与 system prompt 模板由 0.4.9 fake LLM 抓包生成；单轮请求的完整 system content 在路径归一化后与原版 14,227 字符逐字符一致。8 轮两侧均为 27 个模型请求/26 个工具，这是历史对拍记录；原版 context 文件及 durable memory 数组顺序跨运行会变化，源码不假定其固定顺序。主请求保留 Rail 3 查询改写与 todo reminder；无工具 nudge 已因正常问答误判而移除，详见下文「正常回答的结束判定」。
 - `health`、`/v1/log/level`、`/v1/log/source`、workspace `config/reload` 已对齐；`write.overwrite`、`job_output.timeout_seconds`、`edit/multiedit` 读取守卫与 LLM 代理已接入。
 - 深层能力的对照、测试与剩余差异以 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md) §5 为准。
 
@@ -45,8 +45,14 @@
 
 - `agent.go` 将 SSE 更新与数据库落盘分开：首个正文/推理/工具参数片段立即发布，后续使用 `streamUpdates` 在约 60ms 窗口合并并尾随冲刷；模型在最后一片后暂停时也会更新界面。SQLite 中间保存仍按约 900ms 节流，流结束、错误和取消照常保存终态；读消息快照不代替实时事件。
 - 工具参数生成期间创建同一个 `tool_call` part 并显示 `finished:false`，定型后覆盖该 part；首片显示 ID 稳定，实际执行使用供应商完整分段 ID（缺失时使用生成 ID），工具参数与执行顺序保持原契约。
-- 合并器在流回调线程序列化不可变快照，定时器不读仍在修改的 map；`Close` 在 finish / run_complete 前同步冲刷并停止，终态之后不能出现旧增量。Broker 入队前也序列化 payload，防止异步编码与流回调并发读写；慢订阅队列满时关闭该订阅，已有有序前缀读完后 EOF，桌面重连并拉取快照，不创建无序发送 goroutine。
+- 合并器在流回调线程复制 Parts 并递归冻结可变 map/slice，仅在 flush 时交给 Broker 编码累计消息；类型化容器、指针、自定义 Marshaler 等仍在调用线程转成独立 RawMessage。`Close` 在 finish / run_complete 前同步冲刷并停止，终态之后不能出现旧增量。Broker 入队前继续冻结 payload，慢订阅队列满时关闭该订阅，已有有序前缀读完后 EOF，桌面重连并拉取快照。
 - 回归：`stream_updates_test.go` 覆盖首片/尾片/关闭顺序；`pubsub_stream_test.go` 覆盖不可变载荷、满队列和并发挂接；`agent_stream_test.go` 使用隔离配置与本地假模型，验证模型暂停时正文、推理和工具参数已可见，以及错误/取消前尾片冲刷与完整工具 ID。
+
+### SSE 广播的单次编码
+
+- Broker 在发布时冻结 payload；无订阅者时只做 payload 冻结，不进行完整 Envelope 编码；SSE 首次写出时用 `sync.Once` 惰性生成完整 Envelope JSON，随后多个订阅者共享同一字节切片。手工构造的 Envelope 仍由 `jsonBytes` 直接序列化，不改变 wire JSON 字段。
+- `pubsub_stream_test.go` 的 `BenchmarkBrokerSSEFanoutEncoding` 覆盖 0/1/8/32 个订阅者。Windows amd64、Go 1.27.3、约 13.8 KB 消息的 32 订阅者场景，改动前约 224.5 µs/op、453.9 KB/op、167 allocs/op；改动后约 21.1 µs/op、27.8 KB/op、13 allocs/op。0 订阅者约 10.4 µs/op、14.0 KB/op、8 allocs/op；结合代码路径可确认此场景不编码完整 Envelope。此为本机合成 fan-out 基准，不代表真实 SSE flush/网络吞吐。
+- 回归：`TestBrokerPreencodesSSEEnvelopeOnce` 验证多个订阅者获得相同底层预编码缓冲；`TestBrokerPublishWithoutSubscribers` 验证无订阅时发布不会创建挂载者；现有载荷快照、队列溢出与并发挂接测试覆盖隔离和顺序。
 
 ## 每轮模型性能与用量记录
 
@@ -54,6 +60,35 @@
 - 流式更新在首个现有 part 的 `data.model_metrics` 上携带 TTFT，不提前插入 finish；正常、错误和取消收尾均将最终记录放到 finish 的 `data.model_metrics`，清除临时副本。沿用现有 parts JSON 落盘，不增加数据库列；重新加载、应用重启后仍可读取，统计数据不进入下一次模型上下文。
 - OpenAI-compatible usage 独立于 choices 解析，包括 `choices:[]` 的尾块；仅当输入/输出字段实际提供且非负时记录真实用量。缓存读取标准 `prompt_tokens_details.cached_tokens`，兼容 `prompt_cache_hit_tokens`，标准字段优先；缺失与真实 0 分开，越界缓存字段忽略。重复 usage 按最新有效快照覆盖，不累计。
 - `request_metrics_test.go` 验证实时 TTFT、终态采样、SQLite 重开保留和完整 Agent 用量链路；`llm_usage_test.go` 验证 usage-only、缓存兼容字段、零/缺失/异常值及推理降级兼容。标题、召回改写等辅助请求不计入对话轮次指标。
+
+## Provider 流生命周期与安全重试
+
+- 每次底层流式请求独立记录 `first_event_ms`、`event_gap_max_ms`、`event_gap_p95_ms`、`terminal_signal`、`stream_outcome`、`error_kind`、`idle_timeout_enabled`，随 finish 的 `model_metrics` 持久化。首事件从请求开始计时；watchdog 从收到响应头开始计时。间隔 P95 使用固定 64 桶毫秒直方图上界近似并夹到实测最大值，空间不随长流增长。
+- 有效进展为成功解码后的正文、推理、工具 ID/名称/参数、非空 finish_reason、合法非负 usage，以及 `[DONE]` 终止信号；空行、注释、role-only、非法 JSON/usage 不续命。`first_event_ms` 与既有可见首字 TTFT 的口径不同，不能互换。
+- 默认仅观测：`[DONE]` → `done/complete`；只有 finish_reason 后 EOF → `finish_reason/complete`；无终止信号 EOF → `eof_only/truncated`，默认仍成功返回；错误块 → `error_chunk/failed`；用户取消 → `cancel/aborted` 且无 error_kind；watchdog → `timeout/stalled`。HTTP/网络失败在无终止信号时为 `none/failed`。
+- 下列环境变量在构造客户端时读取；超时接受 `0..86400000` 毫秒，0 为不限：`ADMX_LLM_RESPONSE_HEADER_TIMEOUT_MS`、`ADMX_LLM_FIRST_EVENT_TIMEOUT_MS`、`ADMX_LLM_STREAM_IDLE_TIMEOUT_MS`。默认分别为 30s、60s、30s；响应头等待与首事件/事件间隔独立，错误 HTTP 响应体读取也受首事件 watchdog 约束。`http.Client.Timeout` 保持 0，不以整个请求总时长切断合法长生成。
+- `ADMX_LLM_STRICT_TERMINAL` 默认 true，将无终态 EOF 转为 `stream_incomplete` 暂态错误；显式 false 可恢复兼容模式。provider 的 `supports_finish_reason:false` 可为已知 EOF 网关保留兼容，缺省等同 true。非法配置退回默认并仅记录配置键，不回显原值。
+- `LLMError` 按 HTTP 状态、精确 code/type 和网络错误链分类为 quota/rate_limit/auth/transient/invalid_request；错误文本不参与通用分类。保留旧 reasoning_effort 文案降档特例。`ADMX_LLM_RETRY_TRANSIENT`、`ADMX_LLM_RETRY_RATE_LIMIT` 分别接受 0..10，默认 1 和 0；通用重试要求严格模式已开启。
+- 重试与推理档位降级共用单个循环，任何正文/推理/工具 ID/名称/参数/finish、本地回调失败或本轮已经执行过工具都禁止重放。限流与暂态独立计数，优先有效 `retry-after-ms` / `Retry-After`，否则 1s 指数退避、基础上限 8s、0.75–1.0 jitter；单次等待最多 60s，后续重试安排受 120s 累计时间预算限制；context 可立即中断退避。
+- 主 Agent 每次重试保留旧 assistant，finish 中标 `superseded:true`；新的尝试使用新 message ID，最后一次不标 superseded。失败记录退出工作上下文、压缩输入和模型消息，审计历史保留。审计写入/新占位创建失败时停止重放。未完成/失败的工具参数及没有对应 tool_result 的悬空调用不进入后续模型请求；`finish_reason:length` 的工具调用不执行。
+- 每次主 Agent 底层流请求都写 `evt=llm.stream.finish`：成功为 INFO，异常为 WARN；除终态、错误类别和事件间隔外，还记录 `ttft_ms`、`first_event_ms`、`model`、`provider`。`agent.turn.start` 带 `active_runs`，同会话提示入队写 `agent.prompt.queued` 并带 `queue_depth`。不记录正文、参数、URL 或密钥；session/message/run 标识仅供日志关联，不用作聚合指标标签。
+- `scripts/analyze-llm-stream-metrics.mjs <server-log-dir>` 读取 `adm-server.jsonl` 及 `.1/.2` 轮转文件，输出 overall、by_provider、by_model 的终态/错误计数、TTFT、首事件和事件间隔分位数，以及 `active_runs` / `queue_depth` / `admission_wait_ms` 分布。只输出聚合值，不输出 session/run/message ID；回归为 `node --test scripts/llm-stream-metrics.test.mjs`。
+
+### F6 有界并发准入
+
+- `ADMX_LLM_MAX_CONCURRENT_REQUESTS` 默认 2，接受 `0..64`；0 完全关闭准入，恢复原有行为。`ADMX_LLM_ADMISSION_QUEUE_LIMIT` 默认 32，接受 `0..256`。
+- 准入发生在供应商 HTTP 请求之前，按 FIFO 等待；队列满返回 `rate_limit` / `admission_queue_full`，尚未发送供应商请求。等待可被 context 取消，取消后从队列摘除；获得名额的等待记录 `evt=llm.admission.wait` 与 `wait_ms`。F6 配置在进程内首次创建 LLM 客户端时读取。
+- 首事件 watchdog 在获得名额并开始请求后计时，因此准入等待不需要 `StreamIdleHold`。回滚可将 `ADMX_LLM_MAX_CONCURRENT_REQUESTS=0`。
+- 2026-12-05 使用 `deepseek-v4.1-flash-1017` 的 24 请求真实采样中，启用默认准入后 24/24 完成；准入等待 P95 18.179s、最大 19.396s。采样前同规模测试有 3 个暂态失败、6 个客户端 150s 超时，作为启用容量 2 的依据。
+
+## 消息持久化失败与实时帧契约
+
+- `FinishMessage` 返回 error；消息不存在返回 `sql.ErrNoRows`。最终写入顺序为最终 parts → 完成时间 → 终态 message.updated → run_complete；parts 失败时不把旧 checkpoint 标成完成。任一步失败仍发出完成事件，`persist_error:true` 标记保存不完整，不把数据库错误拼进模型正文，不自动重试 SQLite 写入。
+- 900ms checkpoint 失败不中断流，成功后连续计数清零；同一轮累计出现连续 3 次失败便保留 `persist_degraded:true`，即使最终恢复也可见。最终写入失败时未执行的工具不产生副作用。错误日志 `evt=message.persist.failure` 仅带关联标识、stage 和有界错误类别（busy/readonly/io/full/permission/missing/closed/database）。
+- 桌面收到 persist_error 仍收尾并保留本地最终快照，显示复制提示；Store 的同 ID 合并保护也覆盖迟到刷新。persist_degraded 且最终成功显示恢复提示，正常完成无额外保存警告。
+- 只有后继帧携带同一消息完整权威快照的流式 `message.updated` 才允许在 60ms 窗口合并。`message.created`、最终 `message.updated`、权限请求/通知、错误 agent_event、run_complete 不进入合并器；不得把追加型工具输出当作可丢的快照。
+- 60ms 实时合并与 900ms 持久 checkpoint 是独立常量，不互相推导。Broker 队列满会关闭慢订阅，完整终态不能保证送达已经断开的客户端；重连需拉取消息/会话快照，不宣称 SSE 有持久事件重放。持久化失败时数据库快照本身可能不完整，当前界面的内存保护不保证应用重启后恢复。
+- 回归入口：`llm_stream_policy_test.go`、`llm_error_kind_test.go`、`llm_retry_policy_test.go`、`agent_reliability_test.go`、`stream_updates_test.go`、`pubsub_stream_test.go`；业务模板 `runAgentReliabilityRegressions()`。
 
 ## 后台任务
 
@@ -64,6 +99,13 @@
 ## Agent 单轮步数预算
 
 - 单轮最多执行 1000 个 Agent step（`maxSteps`）；触顶仍沿用 `max_steps_reached` 契约，让客户端提示用户继续或结束。
+
+## 正常回答的结束判定
+
+- 模型返回正文且没有工具调用时，正常结束本轮并发送 `run_complete`。能力介绍、纯推理、技术解释和用户提供代码的分析都可以直接作答；用户问题或回答包含「修复」「运行测试」等词语，也不构成强制调用工具的依据。
+- 旧逻辑把「本轮从未调用工具」直接视为未完成，保存并广播 `You stopped and replied with text but called no tools...` 用户消息，最多再请求模型两次。这会把已经完成的回答重新拉回执行，额外污染对话与轮级统计；当前源码已移除该条件及注入消息。
+- 实际工具调用仍按原顺序执行并继续请求模型，直到产生最终正文；流式错误和用户取消沿用各自的错误/取消终态。未完成任务清单仍由 `run_complete.incomplete_todos` 单独报告，桌面据此提示用户收尾。
+- 回归：`agent_completion_test.go` 使用真实 `runTurn` 与隔离假模型，覆盖四类正常回答，检查只有一次主请求、仅一问一答和正确的 `stop` / `run_complete`；`agent_stream_test.go` 继续覆盖工具执行、错误和取消收尾。
 
 ## 批量编辑
 

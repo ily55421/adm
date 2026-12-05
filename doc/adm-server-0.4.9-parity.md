@@ -60,7 +60,7 @@ steps=82 differences=0 order-only=4 whitelisted=2
 - 系统提示词改为 0.4.9 模板（约 13K 字符），动态渲染工作目录、git 状态、日期、项目树、skills XML 与决策契约。
 - 主请求注入原版 todo reminder，顺序为 `system → reminder → user/history`。
 - 主请求前发送 Rail 3 归档查询改写请求（`temperature=0.2`、`max_tokens=256`）。
-- 模型只回文本不调用工具时，追加原版 nudge，最多两次。
+- 历史原版行为是模型只回文本不调用工具时追加 nudge，最多两次；当前 ADMX 源码已移除该通用条件，正常文本回答直接结束，避免把问答与纯推理误判为任务中断。这是明确的体验修正，详见 [source-agent-server.md](source-agent-server.md#正常回答的结束判定)。
 - 修复同一 SSE chunk 包含多个 tool call 时只保留最后一个的问题。
 - 发送前估算固定前缀与工作历史 token，超窗口时在 Agent 运行中触发自动摘要压缩；手动 `/summarize` 的忙状态语义保持不变。
 - 取消/流式错误也会完成 assistant 消息的 `finish` part 与落库，不再留下永久未完成消息。
@@ -80,9 +80,9 @@ pwsh -NoProfile -File .\scripts\parity\capture-parity.ps1
 
 新增回归覆盖：
 
-- `server/parity_049_test.go`：health/log 控制、系统提示词、write/edit 守卫、`timeout_seconds`、单 chunk 多工具调用、日志 compact 输出、Rail 3 + todo reminder + nudge 运行时契约。
+- `server/parity_049_test.go`：health/log 控制、系统提示词、write/edit 守卫、`timeout_seconds`、单 chunk 多工具调用、日志 compact 输出、Rail 3 + todo reminder 运行时契约；正常回答只发一次主请求。
 - `server/tools_test.go`：0.4.9 前缀基线（原版同场景也会超过 9400 并记录告警）。
-- `server/attachments_test.go`、`server/server_test.go`、`server/hooks_test.go`：适配查询改写与 nudge 后的请求序列。
+- `server/attachments_test.go`、`server/server_test.go`、`server/hooks_test.go`：查询改写与主请求序列；`server/agent_completion_test.go` 验证正常回答不再注入无工具 nudge。
 
 ## 5. 八项深层对齐状态（不能用 HTTP 差分替代）
 

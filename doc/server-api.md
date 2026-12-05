@@ -169,6 +169,17 @@ GUI 客户端通过 `GET /v1/workspaces/{id}/events` 订阅 Server-Sent Events�
 
 > **`empty_output`**：本轮正常结束（无 error、未取消）但没有任何可用输出（正文与工具调用皆无）时为 `true`，客户端据此提示"模型未产生有效输出"，不要当成静默成功。
 
+ADMX 源码的增量可选字段（旧服务端可省略，客户端应忽略未知字段）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `error_kind` | `rate_limit` / `quota` / `auth` / `transient` / `invalid_request`；取消/未知时省略，不根据错误文案推断。F6 准入队列满时使用 `rate_limit`，`error` 中包含 `admission_queue_full` |
+| `incomplete_reason` | 无 error、未取消时可为 `missing_tool_call` / `no_visible_output` / `truncated_without_output`；工具终态未给出实际调用时即使有正文也可为 missing_tool_call |
+| `persist_error` | 最终 parts/完成时间或重试审计记录写入失败；非致命保存标记，事件仍是本轮权威结束信号 |
+| `persist_degraded` | 本轮中间 checkpoint 曾连续失败至少 3 次；最终保存成功时只报告恢复警告 |
+
+`persist_error` 不代表回复已可靠落盘。客户端须保留收到的最终内存快照并提示复制，避免在途/随后刷新用旧 checkpoint 覆盖；重新打开或重启后仍可能丢失未保存内容。流观测详细口径、配置和默认值见 [源码服务端](source-agent-server.md#provider-流生命周期与安全重试)。
+
 > **`incomplete_todos`**：本轮正常结束时任务清单仍有未完成项的数量（`pending` / `in_progress` 计数，全部完成时为 0，字段使用 `omitempty`）。非 0 表示模型在正文里宣称完成、`todos` 却从未回写完成态——服务端未完成 todos nudge 用尽预算后结束本轮，会话里的 todos 就是这份未完成列表。桌面端据此提示"任务清单还有 N 项未完成，可发送继续让模型收尾"，不要用终稿正文覆盖面板状态。
 
 > **步数触顶**：当 `error` 包含 `max_steps_reached` 时，表示模型本轮用完了步数预算（1000 步）仍在正常干活，任务可能未完成。这不是故障，客户端应提示用户可发送"继续"恢复任务（桌面端表现为"继续干活/终止查看原因"决策弹窗）。该 token 是前后端契约，服务端改文案不得移除。
@@ -1836,9 +1847,9 @@ type ContentPart =
   | { type: "reasoning"; data: { thinking: string; signature: string; started_at?: number; finished_at?: number; model_metrics?: ModelMetrics } }
   | { type: "image_url"; data: { url: string; detail?: string } }
   | { type: "binary"; data: { path: string; mime_type: string; data: string } }
-  | { type: "tool_call"; data: { id: string; name: string; input: string; type?: string; finished?: boolean; model_metrics?: ModelMetrics } }
+  | { type: "tool_call"; data: { id: string; name: string; input: string; type?: string; finished?: boolean; is_error?: boolean; model_metrics?: ModelMetrics } }
   | { type: "tool_result"; data: { tool_call_id: string; name: string; content: string; data?: string; mime_type?: string; metadata: string; is_error: boolean } }
-  | { type: "finish"; data: { reason: string; time: number; message?: string; details?: string; model_metrics?: ModelMetrics } }
+  | { type: "finish"; data: { reason: string; time: number; message?: string; details?: string; superseded?: boolean; model_metrics?: ModelMetrics } }
   | { type: "shell_command"; data: { command: string; output: string; exit_code: number } };
 
 // ADMX 源码扩展：每次主模型调用的实测记录，缺失字段表示未观测/接口未返回。
@@ -1851,10 +1862,17 @@ interface ModelMetrics {
   prompt_tokens?: number;
   completion_tokens?: number;
   cached_prompt_tokens?: number;
+  first_event_ms?: number;
+  event_gap_max_ms?: number;
+  event_gap_p95_ms?: number;
+  terminal_signal?: "done" | "finish_reason" | "eof_only" | "error_chunk" | "timeout" | "cancel" | "none";
+  stream_outcome?: "complete" | "truncated" | "stalled" | "aborted" | "failed";
+  error_kind?: "rate_limit" | "quota" | "auth" | "transient" | "invalid_request";
+  idle_timeout_enabled?: boolean;
 }
 ```
 
-**FinishReason 取值**：`end_turn`、`max_tokens`、`tool_use`、`canceled`、`error`、`unknown`
+**FinishReason 取值**：兼容旧 `end_turn`、`max_tokens`、`tool_use`、`canceled`、`error`、`unknown`；ADMX 源码正常文本为 `stop`，输出预算终止为 `length`。`superseded:true` 表示无输出自动重试前保留的失败尝试，仅供历史审计，不进入模型/压缩上下文。
 
 **模型性能与用量**：流式阶段的 `model_metrics` 临时附在首个正文/推理/工具调用 part 上，供 TTFT 即时显示；请求结束后仅保留在 finish part 中，并随原有 parts JSON 持久化。零值是有效观测，缺失不等于零；输入/输出和缓存量来自模型接口，不用会话累计值或文本估算替代。TTFT 从主模型请求开始到首个正文、思考或工具名称/参数增量，`generation_ms` 从该增量到流结束；协议 ID / role / finish 不算首字。多个请求按各自记录汇总，标题等辅助调用不纳入。
 
