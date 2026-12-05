@@ -31,6 +31,11 @@ func agentStreamWait(r *http.Request, gate <-chan struct{}) bool {
 // 使用隔离配置、临时工作区和真实 runTurn；标题/归档改写请求不消耗主流脚本。
 func newAgentStreamFixture(t *testing.T, mainStream http.HandlerFunc) (*workspace, Session, <-chan Envelope, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
+	return newAgentStreamFixtureWithPrompt(t, "流式测试", mainStream)
+}
+
+func newAgentStreamFixtureWithPrompt(t *testing.T, prompt string, mainStream http.HandlerFunc) (*workspace, Session, <-chan Envelope, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
 	s, workdir, _, _, closeServer := newTestServer(t)
 	t.Cleanup(closeServer)
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +100,7 @@ func newAgentStreamFixture(t *testing.T, mainStream http.HandlerFunc) (*workspac
 	})
 	go func() {
 		defer close(done)
-		ws.agent.runTurn(ctx, AgentMessage{SessionID: sess.ID, RunID: "stream-test", Prompt: "流式测试"})
+		ws.agent.runTurn(ctx, AgentMessage{SessionID: sess.ID, RunID: "stream-test", Prompt: prompt})
 	}()
 	return ws, sess, events, cancel, done
 }

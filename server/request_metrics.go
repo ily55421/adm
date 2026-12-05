@@ -13,6 +13,7 @@ type modelMetricsSnapshot struct {
 	PromptTokens       *int64   `json:"prompt_tokens,omitempty"`
 	CompletionTokens   *int64   `json:"completion_tokens,omitempty"`
 	CachedPromptTokens *int64   `json:"cached_prompt_tokens,omitempty"`
+	*StreamObservation
 }
 
 type modelRequestMetrics struct {
@@ -21,6 +22,7 @@ type modelRequestMetrics struct {
 	promptTokens       *int64
 	completionTokens   *int64
 	cachedPromptTokens *int64
+	stream             *StreamObservation
 }
 
 func newModelRequestMetrics(startedAt time.Time) *modelRequestMetrics {
@@ -44,10 +46,16 @@ func (m *modelRequestMetrics) observe(delta StreamDelta, at time.Time) {
 	}
 }
 
+func (m *modelRequestMetrics) observeStream(observation StreamObservation) {
+	copy := observation
+	m.stream = &copy
+}
+
 func (m *modelRequestMetrics) snapshot(finishedAt time.Time) modelMetricsSnapshot {
 	out := modelMetricsSnapshot{
 		StartedAtMS: m.startedAt.UnixMilli(), PromptTokens: m.promptTokens,
 		CompletionTokens: m.completionTokens, CachedPromptTokens: m.cachedPromptTokens,
+		StreamObservation: m.stream,
 	}
 	if !m.firstTokenAt.IsZero() {
 		firstAt := m.firstTokenAt.UnixMilli()

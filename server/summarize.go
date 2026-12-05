@@ -366,7 +366,7 @@ func workingContext(all []StoredMessage) []StoredMessage {
 	var summary *StoredMessage
 	for i := range all {
 		m := all[i]
-		if m.IsCompressed {
+		if m.IsCompressed || messageSuperseded(m.Message) {
 			continue
 		}
 		if m.IsSummary {

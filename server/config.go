@@ -494,15 +494,16 @@ func (cs *ConfigStore) Selected() SelectedModel {
 
 // Provider 是一个 openai-compat 提供商配置。
 type Provider struct {
-	ID          string      `json:"id"`
-	Name        string      `json:"name"`
-	BaseURL     string      `json:"base_url,omitempty"`
-	Type        string      `json:"type"`
-	APIKey      string      `json:"api_key,omitempty"`
-	Discover    bool        `json:"-"`
-	DiscoverSet bool        `json:"-"`
-	Models      []ModelInfo `json:"models"`
-	MaxConns    int         `json:"-"`
+	ID                   string      `json:"id"`
+	Name                 string      `json:"name"`
+	BaseURL              string      `json:"base_url,omitempty"`
+	Type                 string      `json:"type"`
+	APIKey               string      `json:"api_key,omitempty"`
+	Discover             bool        `json:"-"`
+	DiscoverSet          bool        `json:"-"`
+	Models               []ModelInfo `json:"models"`
+	MaxConns             int         `json:"-"`
+	SupportsFinishReason *bool       `json:"supports_finish_reason,omitempty"`
 }
 
 // ProvidersMap 返回按 id 索引的 provider 映射。GET /config 与工作区 config 里的
@@ -535,6 +536,13 @@ func (cs *ConfigStore) Providers() []Provider {
 		}
 		prov.BaseURL, _ = p["base_url"].(string)
 		prov.APIKey, _ = p["api_key"].(string)
+		if rawValue, exists := p["supports_finish_reason"]; exists {
+			if value, ok := rawValue.(bool); ok {
+				prov.SupportsFinishReason = &value
+			} else {
+				slog().Printf("WARN llm.config: invalid provider setting, using required default evt=llm.config.invalid setting=supports_finish_reason")
+			}
+		}
 		if t, ok := p["type"].(string); ok && t != "" {
 			prov.Type = t
 		}

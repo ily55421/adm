@@ -439,13 +439,25 @@ func (s *Store) UpdateMessageParts(id string, parts []Part) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE messages SET parts = ?, updated_at = ? WHERE id = ?`, string(b), nowSec(), id)
-	return err
+	result, err := s.db.Exec(`UPDATE messages SET parts = ?, updated_at = ? WHERE id = ?`, string(b), nowSec(), id)
+	return checkMessageWrite(result, err)
 }
 
 // FinishMessage 标记消息完成时间。
-func (s *Store) FinishMessage(id string) {
-	_, _ = s.db.Exec(`UPDATE messages SET finished_at = ? WHERE id = ?`, nowSec(), id)
+func (s *Store) FinishMessage(id string) error {
+	result, err := s.db.Exec(`UPDATE messages SET finished_at = ? WHERE id = ?`, nowSec(), id)
+	return checkMessageWrite(result, err)
+}
+
+func checkMessageWrite(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return sql.ErrNoRows
+	}
+	return err
 }
 
 // ListMessages 按创建顺序返回会话全部消息。

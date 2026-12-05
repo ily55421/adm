@@ -248,9 +248,12 @@ func (w *rotatingJSONLog) Write(p []byte) (int, error) {
 func parseServerLogLine(line string) serverLogRecord {
 	level := "INFO"
 	lower := strings.ToLower(line)
-	if strings.HasPrefix(lower, "error ") || strings.HasPrefix(lower, "panic:") || strings.Contains(lower, " ! ") {
+	switch {
+	case strings.HasPrefix(lower, "info "):
+		level = "INFO"
+	case strings.HasPrefix(lower, "error ") || strings.HasPrefix(lower, "panic:") || strings.Contains(lower, " ! "):
 		level = "ERROR"
-	} else if strings.HasPrefix(lower, "warn ") || strings.Contains(lower, " warn ") || strings.Contains(lower, "timeout") {
+	case strings.HasPrefix(lower, "warn ") || strings.Contains(lower, " warn ") || strings.Contains(lower, "timeout"):
 		level = "WARN"
 	}
 	component := "server"

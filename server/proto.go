@@ -10,7 +10,10 @@
 // 已对齐范围与剩余边界见 doc/adm-server-0.4.9-parity.md。
 package server
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"sync"
+)
 
 // ===== 线上数据结构（proto.*，json 字段名与真实 server 逐字节一致） =====
 
@@ -347,12 +350,16 @@ type MCPGetPromptRequest struct {
 	Args     map[string]any `json:"args,omitempty"`
 }
 
-// ===== SSE 事件 =====
-
-// Envelope 是 SSE 事件信封：外层 type + pubsub.Payload。
 type Envelope struct {
-	Type    string  `json:"type"`
-	Payload Payload `json:"payload"`
+	Type    string        `json:"type"`
+	Payload Payload       `json:"payload"`
+	wire    *envelopeWire `json:"-"`
+}
+
+type envelopeWire struct {
+	once sync.Once
+	data []byte
+	err  error
 }
 
 // Payload 是事件载荷：内层 type（created/updated/deleted）+ 资源本体。
@@ -375,14 +382,18 @@ type AgentEvent struct {
 
 // RunComplete 对应 proto.RunComplete（每轮顶层 turn 精确一次）。
 type RunComplete struct {
-	SessionID       string `json:"session_id"`
-	RunID           string `json:"run_id,omitempty"`
-	MessageID       string `json:"message_id"`
-	Text            string `json:"text,omitempty"`
-	Error           string `json:"error,omitempty"`
-	Cancelled       bool   `json:"cancelled,omitempty"`
-	EmptyOutput     bool   `json:"empty_output,omitempty"`
-	IncompleteTodos int    `json:"incomplete_todos,omitempty"`
+	SessionID        string    `json:"session_id"`
+	RunID            string    `json:"run_id,omitempty"`
+	MessageID        string    `json:"message_id"`
+	Text             string    `json:"text,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	Cancelled        bool      `json:"cancelled,omitempty"`
+	EmptyOutput      bool      `json:"empty_output,omitempty"`
+	IncompleteTodos  int       `json:"incomplete_todos,omitempty"`
+	ErrorKind        ErrorKind `json:"error_kind,omitempty"`
+	IncompleteReason string    `json:"incomplete_reason,omitempty"`
+	PersistError     bool      `json:"persist_error,omitempty"`
+	PersistDegraded  bool      `json:"persist_degraded,omitempty"`
 }
 
 // ConfigChanged 对应 proto.ConfigChanged。

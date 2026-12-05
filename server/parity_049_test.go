@@ -198,12 +198,16 @@ func TestAgentLogsCompactShape(t *testing.T) {
 	}
 }
 
-func TestAgentRuntimeContractMatches049(t *testing.T) {
-	_, workdir, hc, base, cleanup := newTestServer(t)
+func TestAgentRuntimeContractWithoutForcedTools(t *testing.T) {
+	s, workdir, hc, base, cleanup := newTestServer(t)
 	defer cleanup()
 	llm := newCaptureLLM(t, "done")
 	patchProviderBaseURL(t, llm.srv.URL)
 	wsPath := newMCPTestWorkspace(t, hc, base, workdir)
+	ws, ok := s.getWorkspace(strings.TrimPrefix(wsPath, "/v1/workspaces/"))
+	if !ok {
+		t.Fatal("测试工作区未注册")
+	}
 	status, data := doJSON(t, hc, base, "POST", wsPath+"/sessions", struct{}{})
 	if status != http.StatusOK {
 		t.Fatalf("create session: %d %s", status, data)
@@ -217,10 +221,14 @@ func TestAgentRuntimeContractMatches049(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
-	for len(llm.requests()) < 5 && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
+	for ws.agent.IsBusy(sid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	var rewrite, firstMain, nudgedMain *capturedRequest
+	if ws.agent.IsBusy(sid) {
+		t.Fatal("等待 Agent 正常结束超时")
+	}
+	var rewrite, firstMain *capturedRequest
+	mainRequests := 0
 	for _, raw := range llm.requests() {
 		var request capturedRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -230,17 +238,17 @@ func TestAgentRuntimeContractMatches049(t *testing.T) {
 			rewrite = &request
 		}
 		if len(request.Tools) > 0 {
+			mainRequests++
 			if firstMain == nil {
 				firstMain = &request
 			}
-			last := request.Messages[len(request.Messages)-1]
-			if last.Role == "user" && last.Content == noToolNudge {
-				nudgedMain = &request
-			}
 		}
 	}
-	if rewrite == nil || firstMain == nil || nudgedMain == nil {
-		t.Fatalf("missing runtime contracts: rewrite=%v firstMain=%v nudged=%v requests=%d", rewrite != nil, firstMain != nil, nudgedMain != nil, len(llm.requests()))
+	if mainRequests != 1 {
+		t.Fatalf("完整文本回答后主请求次数=%d，期望 1", mainRequests)
+	}
+	if rewrite == nil || firstMain == nil {
+		t.Fatalf("缺少运行时契约请求: rewrite=%v firstMain=%v requests=%d", rewrite != nil, firstMain != nil, len(llm.requests()))
 	}
 	if rewrite.Temperature == nil || *rewrite.Temperature != 0.2 || !strings.HasPrefix(rewrite.Messages[0].Content, recallRewriteInstruction) {
 		t.Fatalf("rewrite request shape=%+v", rewrite)

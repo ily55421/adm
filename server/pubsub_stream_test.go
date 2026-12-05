@@ -3,6 +3,8 @@ package server
 import (
 	"encoding/json"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -175,5 +177,69 @@ func TestBrokerConcurrentPublishAttachDetachKeepsOrder(t *testing.T) {
 				t.Fatal("并发重挂接后存在未关闭的旧订阅")
 			}
 		}
+	}
+}
+
+var benchmarkSSEEnvelope []byte
+
+func BenchmarkBrokerSSEFanoutEncoding(b *testing.B) {
+	payload := Message{
+		ID: "benchmark-message",
+		Parts: []Part{{Type: "text", Data: map[string]any{
+			"text": strings.Repeat("streaming message payload ", 512),
+		}}},
+	}
+	for _, subscribers := range []int{0, 1, 8, 32} {
+		b.Run(strconv.Itoa(subscribers), func(b *testing.B) {
+			broker := NewBroker()
+			defer broker.CloseAll()
+			channels := make([]chan Envelope, subscribers)
+			for i := range channels {
+				channels[i] = broker.Attach(strconv.Itoa(i))
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload.Parts[0].Data["text"].(string))))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				broker.Publish("message", "updated", payload)
+				for _, ch := range channels {
+					env := <-ch
+					wire, err := env.jsonBytes()
+					if err != nil {
+						b.Fatal(err)
+					}
+					benchmarkSSEEnvelope = wire
+				}
+			}
+		})
+	}
+}
+
+func TestBrokerPreencodesSSEEnvelopeOnce(t *testing.T) {
+	broker := NewBroker()
+	defer broker.CloseAll()
+	first := broker.Attach("first")
+	second := broker.Attach("second")
+	broker.Publish("message", "updated", Message{ID: "cached-wire"})
+	left := streamTestReceive(t, first, time.Second)
+	right := streamTestReceive(t, second, time.Second)
+	leftWire, err := left.jsonBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightWire, err := right.jsonBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftWire) == 0 || string(leftWire) != string(rightWire) || &leftWire[0] != &rightWire[0] {
+		t.Fatalf("订阅者没有收到共享的预编码 envelope: left=%q right=%q", leftWire, rightWire)
+	}
+}
+
+func TestBrokerPublishWithoutSubscribers(t *testing.T) {
+	broker := NewBroker()
+	broker.Publish("message", "updated", Message{ID: "no-subscriber"})
+	if broker.Count() != 0 {
+		t.Fatalf("无订阅者 Broker count = %d", broker.Count())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,10 +18,13 @@ import (
 )
 
 type LLMClient struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	hc      *http.Client
+	BaseURL      string
+	APIKey       string
+	Model        string
+	hc           *http.Client
+	StreamPolicy streamPolicy
+	RetryPolicy  llmRetryPolicy
+	admission    *llmAdmission
 }
 
 type acceptedReasoningEffort struct {
@@ -37,17 +41,21 @@ var reasoningEffortCache = map[string]acceptedReasoningEffort{}
 // NewLLMClient 建立客户端。
 func NewLLMClient(baseURL, apiKey, model string) *LLMClient {
 	return &LLMClient{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
-		Model:   model,
+		BaseURL:      strings.TrimRight(baseURL, "/"),
+		APIKey:       apiKey,
+		Model:        model,
+		StreamPolicy: streamPolicyFromEnv(),
+		RetryPolicy:  llmRetryPolicyFromEnv(),
+		admission:    sharedLLMAdmissionFromEnv(),
 		hc: &http.Client{
 			Timeout: 0, // 由调用方 ctx 控制
 			Transport: &http.Transport{
-				MaxIdleConns:        4,
-				IdleConnTimeout:     90 * time.Second,
-				DisableCompression:  false,
-				MaxConnsPerHost:     4,
-				TLSHandshakeTimeout: 15 * time.Second,
+				MaxIdleConns:          4,
+				IdleConnTimeout:       90 * time.Second,
+				DisableCompression:    false,
+				MaxConnsPerHost:       4,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ResponseHeaderTimeout: time.Duration(readLLMEnvIntWithDefault("ADMX_LLM_RESPONSE_HEADER_TIMEOUT_MS", 86400000, defaultLLMResponseHeaderTimeoutMS)) * time.Millisecond,
 			},
 		},
 	}
@@ -64,13 +72,24 @@ func NewLLMClientWithProxy(baseURL, apiKey, model, proxyURL string) *LLMClient {
 	return client
 }
 
+func (c *LLMClient) admissionLimiter() *llmAdmission {
+	if c.admission != nil {
+		return c.admission
+	}
+	return sharedLLMAdmissionFromEnv()
+}
+
 type LLMOptions struct {
-	Temperature     *float64
-	TopP            *float64
-	ReasoningEffort string
-	ReasoningLevels []string
-	Tools           []LLMTool
-	MaxTokens       int64
+	Temperature          *float64
+	TopP                 *float64
+	ReasoningEffort      string
+	ReasoningLevels      []string
+	Tools                []LLMTool
+	MaxTokens            int64
+	SupportsFinishReason *bool
+	ToolsExecuted        bool
+	OnStreamEnd          func(StreamObservation)
+	OnRetry              func(error) error
 }
 
 // StreamDelta 是流式响应中的一个增量。
@@ -138,6 +157,7 @@ type chatChunk struct {
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
+		Code    any    `json:"code"`
 	} `json:"error"`
 }
 
@@ -214,7 +234,7 @@ func reasoningLevelDeclared(level string, levels []string) bool {
 	return false
 }
 
-// Stream 在明确拒绝 reasoning_effort 且尚未输出时，只按已声明的较低档位重试。
+// Stream 只在没有任何输出且未执行工具时重放。档位降级与通用重试共用一个循环。
 func (c *LLMClient) Stream(ctx context.Context, msgs []LLMMessage, opts LLMOptions, fn func(StreamDelta) error) (int64, int64, error) {
 	requested := opts.ReasoningEffort
 	eligible := requested != "" && requested != "off" && requested != "none" && reasoningLevelDeclared(requested, opts.ReasoningLevels)
@@ -224,47 +244,94 @@ func (c *LLMClient) Stream(ctx context.Context, msgs []LLMMessage, opts LLMOptio
 			used = cached
 		}
 	}
-	primaryOpts := opts
-	primaryOpts.ReasoningEffort = used
-	emitted := false
-	callback := func(delta StreamDelta) error {
-		if hasStreamOutput(delta) {
-			emitted = true
+	fallbacks := reasoningEffortFallbacks(used, opts.ReasoningLevels)
+	budget := llmRetryBudget{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
 		}
-		return fn(delta)
-	}
-	prompt, completion, err := c.streamOnce(ctx, msgs, primaryOpts, callback)
-	if err == nil || emitted || !eligible || !isReasoningEffortRejection(err) {
-		return prompt, completion, err
-	}
-	for _, fallback := range reasoningEffortFallbacks(requested, opts.ReasoningLevels) {
-		if fallback == used {
-			continue
+		attemptOpts := opts
+		attemptOpts.ReasoningEffort = used
+		emitted, callbackFailed := false, false
+		prompt, completion, err := c.streamOnce(ctx, msgs, attemptOpts, func(delta StreamDelta) error {
+			emitted = emitted || hasStreamOutput(delta)
+			callbackErr := fn(delta)
+			callbackFailed = callbackFailed || callbackErr != nil
+			return callbackErr
+		})
+		if ctx.Err() != nil {
+			return prompt, completion, ctx.Err()
 		}
-		retryOpts := opts
-		retryOpts.ReasoningEffort = fallback
-		prompt, completion, err = c.streamOnce(ctx, msgs, retryOpts, callback)
 		if err == nil {
-			c.cacheReasoningEffort(requested, fallback)
+			if eligible && used != requested {
+				c.cacheReasoningEffort(requested, used)
+			}
 			return prompt, completion, nil
 		}
-		if emitted || !isReasoningEffortRejection(err) {
+		if emitted || callbackFailed || opts.ToolsExecuted {
 			return prompt, completion, err
 		}
+		delay := time.Duration(0)
+		if eligible && isReasoningEffortRejection(err) && len(fallbacks) > 0 {
+			used, fallbacks = fallbacks[0], fallbacks[1:]
+		} else {
+			// 截断观测尚未收紧时，禁止通用重放；保持默认行为。
+			if !c.StreamPolicy.StrictTerminal {
+				return prompt, completion, err
+			}
+			var retry bool
+			var terminalErr error
+			delay, retry, terminalErr = budget.next(err, c.RetryPolicy, time.Now())
+			if !retry {
+				return prompt, completion, terminalErr
+			}
+		}
+		if waitErr := waitLLMRetry(ctx, delay); waitErr != nil {
+			return prompt, completion, waitErr
+		}
+		// 钩子必须完成失败尝试的持久化和上下文隔离，才允许发送下一次请求。
+		if opts.OnRetry != nil {
+			if retryErr := opts.OnRetry(err); retryErr != nil {
+				return prompt, completion, fmt.Errorf("%w (prepare retry: %v)", err, retryErr)
+			}
+		}
 	}
-	return prompt, completion, err
 }
 
 func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMOptions, fn func(StreamDelta) error) (promptTok, completionTok int64, err error) {
-	req := chatRequest{
-		Model:         c.Model,
-		Messages:      msgs,
-		Tools:         opts.Tools,
-		Stream:        true,
-		StreamOptions: &streamOpt{IncludeUsage: true},
-		Temperature:   opts.Temperature,
-		TopP:          opts.TopP,
+	release, admissionWait, err := c.admissionLimiter().acquire(ctx)
+	if err != nil {
+		return 0, 0, err
 	}
+	defer release()
+	if admissionWait > 0 {
+		slog().Printf("INFO llm.admission: request admitted evt=llm.admission.wait wait_ms=%d", admissionWait.Milliseconds())
+	}
+	state := streamObservationState{started: time.Now()}
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer func() {
+		// 父 context 的取消优先于同时发生的 watchdog，不把用户取消记成故障。
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			state.signal, state.outcome = "cancel", "aborted"
+		} else {
+			var stalled *LLMError
+			if cause := context.Cause(reqCtx); errors.As(cause, &stalled) && stalled.Code == "stream_idle_timeout" {
+				err = cause
+				state.signal, state.outcome = "timeout", "stalled"
+			}
+		}
+		if opts.OnStreamEnd != nil {
+			observation := state.snapshot(c.StreamPolicy, err)
+			if observation.StreamOutcome == "aborted" {
+				observation.ErrorKind = ""
+			}
+			opts.OnStreamEnd(observation)
+		}
+	}()
+	req := chatRequest{Model: c.Model, Messages: msgs, Tools: opts.Tools, Stream: true,
+		StreamOptions: &streamOpt{IncludeUsage: true}, Temperature: opts.Temperature, TopP: opts.TopP}
 	if opts.ReasoningEffort != "" && opts.ReasoningEffort != "off" {
 		req.ReasoningEffort = opts.ReasoningEffort
 	}
@@ -275,7 +342,7 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 	if err != nil {
 		return 0, 0, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+"/chat/completions", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", c.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -287,43 +354,46 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 	if err != nil {
 		return 0, 0, fmt.Errorf("LLM 请求失败: %w", err)
 	}
-	defer resp.Body.Close()
+	// context.AfterFunc 的关闭不阻塞调用线程；取消后不再同步等待 Body.Close。
+	stopClose := context.AfterFunc(reqCtx, func() { _ = resp.Body.Close() })
+	defer func() {
+		if stopClose() {
+			_ = resp.Body.Close()
+		}
+	}()
+	watchdog := newStreamWatchdog(c.StreamPolicy, cancel)
+	defer watchdog.stop()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		msg := strings.TrimSpace(string(data))
-		if len(msg) > 500 {
-			msg = msg[:500]
-		}
-		return 0, 0, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, msg)
+		return 0, 0, newLLMHTTPError(resp.StatusCode, resp.Header, data)
 	}
-
-	// SSE 解析：data: {...} 行
+	sawFinish := false
 	br := bufio.NewReaderSize(resp.Body, 64<<10)
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := reqCtx.Err(); err != nil {
 			return promptTok, completionTok, err
 		}
-		line, err := br.ReadString('\n')
+		line, readErr := br.ReadString('\n')
 		if line != "" {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if payload == "" || payload == "[DONE]" {
-					if payload == "[DONE]" {
-						return promptTok, completionTok, nil
-					}
-					continue
+				if payload == "[DONE]" {
+					state.progress(time.Now())
+					state.signal, state.outcome = "done", "complete"
+					return promptTok, completionTok, nil
 				}
 				var chunk chatChunk
-				if jerr := json.Unmarshal([]byte(payload), &chunk); jerr == nil {
-					if chunk.Error != nil && chunk.Error.Message != "" {
-						return promptTok, completionTok, fmt.Errorf("LLM error: %s", chunk.Error.Message)
+				if payload != "" && json.Unmarshal([]byte(payload), &chunk) == nil {
+					if chunk.Error != nil {
+						state.signal = "error_chunk"
+						code, _ := chunk.Error.Code.(string)
+						return promptTok, completionTok, newLLMChunkError(code, chunk.Error.Type, chunk.Error.Message)
 					}
 					usage := StreamDelta{}
 					if u := chunk.Usage; u != nil && u.PromptTokens != nil && u.CompletionTokens != nil && *u.PromptTokens >= 0 && *u.CompletionTokens >= 0 {
 						usage.HasUsage = true
-						usage.PromptTokens = *u.PromptTokens
-						usage.CompletionTokens = *u.CompletionTokens
+						usage.PromptTokens, usage.CompletionTokens = *u.PromptTokens, *u.CompletionTokens
 						cached := u.PromptCacheHitTokens
 						if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
 							cached = u.PromptTokensDetails.CachedTokens
@@ -331,19 +401,31 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 						if cached != nil && *cached >= 0 && *cached <= usage.PromptTokens {
 							usage.CachedPromptTokens = cached
 						}
-						// 供应商给出的是完整快照；后续有效 usage 覆盖先前值。
-						promptTok = usage.PromptTokens
-						completionTok = usage.CompletionTokens
+						promptTok, completionTok = usage.PromptTokens, usage.CompletionTokens
+					}
+					progress := usage.HasUsage
+					for _, ch := range chunk.Choices {
+						if ch.Delta.Content != "" || ch.Delta.Reasoning != "" || ch.Delta.ReasoningContent != "" || deref(ch.FinishReason) != "" {
+							progress = true
+						}
+						if deref(ch.FinishReason) != "" {
+							sawFinish = true
+						}
+						for _, tc := range ch.Delta.ToolCalls {
+							if tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != "" {
+								progress = true
+							}
+						}
+					}
+					if progress {
+						state.progress(time.Now())
+						watchdog.progress()
 					}
 					for _, ch := range chunk.Choices {
-						d := StreamDelta{
-							Reasoning:    ch.Delta.ReasoningContent,
-							FinishReason: deref(ch.FinishReason),
-						}
+						d := StreamDelta{Reasoning: ch.Delta.ReasoningContent, Content: ch.Delta.Content, FinishReason: deref(ch.FinishReason)}
 						if d.Reasoning == "" {
 							d.Reasoning = ch.Delta.Reasoning
 						}
-						d.Content = ch.Delta.Content
 						if len(ch.Delta.ToolCalls) == 0 {
 							if err := fn(d); err != nil {
 								return promptTok, completionTok, err
@@ -365,7 +447,6 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 							}
 						}
 					}
-					// 每块只发送一次 usage，也覆盖 choices 为空的末块。
 					if usage.HasUsage {
 						if err := fn(usage); err != nil {
 							return promptTok, completionTok, err
@@ -374,11 +455,19 @@ func (c *LLMClient) streamOnce(ctx context.Context, msgs []LLMMessage, opts LLMO
 				}
 			}
 		}
-		if err != nil {
-			if err == io.EOF {
+		if readErr != nil {
+			if readErr == io.EOF {
+				if sawFinish {
+					state.signal, state.outcome = "finish_reason", "complete"
+					return promptTok, completionTok, nil
+				}
+				state.signal, state.outcome = "eof_only", "truncated"
+				if c.StreamPolicy.StrictTerminal && (opts.SupportsFinishReason == nil || *opts.SupportsFinishReason) {
+					return promptTok, completionTok, &LLMError{Kind: ErrorKindTransient, Code: "stream_incomplete", Message: "stream_incomplete: provider stream ended without a terminal signal"}
+				}
 				return promptTok, completionTok, nil
 			}
-			return promptTok, completionTok, err
+			return promptTok, completionTok, readErr
 		}
 	}
 }
@@ -413,11 +502,7 @@ func (c *LLMClient) NonStream(ctx context.Context, msgs []LLMMessage, opts LLMOp
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		msg := strings.TrimSpace(string(data))
-		if len(msg) > 500 {
-			msg = msg[:500]
-		}
-		return "", "", 0, 0, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, msg)
+		return "", "", 0, 0, newLLMHTTPError(resp.StatusCode, resp.Header, data)
 	}
 	var out struct {
 		Choices []struct {

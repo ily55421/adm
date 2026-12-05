@@ -24,6 +24,9 @@ func TestServerLogParsesStructuredFieldsAndRedactsSecrets(t *testing.T) {
 	if got := parseServerLogLine("run complete without errors").Level; got != "INFO" {
 		t.Fatalf("ordinary text classified as %s, want INFO", got)
 	}
+	if got := parseServerLogLine("INFO llm.stream: request finished idle_timeout_enabled=false stream_outcome=complete").Level; got != "INFO" {
+		t.Fatalf("explicit INFO with timeout field classified as %s, want INFO", got)
+	}
 }
 
 func TestRotatingJSONLogAppendsValidJSONLAndFilters(t *testing.T) {

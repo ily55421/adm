@@ -17,11 +17,7 @@ const maxSteps = 1000
 // queueLimit 是会话繁忙时允许排队的提示数（超出返回 409）。
 const queueLimit = 10
 
-const (
-	todoReminder    = "<system_reminder>This is a reminder to keep your task list in step with reality. DO NOT mention this reminder to the user explicitly because you are using a todo list and they are already aware.\nIf you are working on tasks that would benefit from a todo list, use the \"todos\" tool and write the full list back the moment an item's work is actually done - do not batch the updates for the end of the turn.\nIf not, please feel free to ignore this message.</system_reminder>"
-	noToolNudge     = "You stopped and replied with text but called no tools. As a coding agent you must actually execute tools (read files, search, run shell, edit code) to complete the task — do not just describe what to do. To fetch a URL or web content, use the fetch tool; never run curl via bash. Continue now by calling the appropriate tool."
-	maxNoToolNudges = 2
-)
+const todoReminder = "<system_reminder>This is a reminder to keep your task list in step with reality. DO NOT mention this reminder to the user explicitly because you are using a todo list and they are already aware.\nIf you are working on tasks that would benefit from a todo list, use the \"todos\" tool and write the full list back the moment an item's work is actually done - do not batch the updates for the end of the turn.\nIf not, please feel free to ignore this message.</system_reminder>"
 
 // coordinator 是 agent 运行循环（对应 internal/agent 的 coordinator）。
 type coordinator struct {
@@ -136,6 +132,7 @@ func (c *coordinator) SendMessage(msg AgentMessage) error {
 		}
 		c.mu.Unlock()
 		c.ws.pushQueued(msg)
+		slog().Printf("agent.prompt: prompt queued evt=agent.prompt.queued session_id=%s queue_depth=%d", msg.SessionID, len(q)+1)
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -201,7 +198,10 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	sessionID := msg.SessionID
 	ws := c.ws
 	turnTrace := "t_" + randUUID()
-	slog().Printf("agent.turn: Agent turn started evt=agent.turn.start session_id=%s run_id=%s turn=%s", sessionID, msg.RunID, turnTrace)
+	c.mu.Lock()
+	activeRuns := len(c.runs)
+	c.mu.Unlock()
+	slog().Printf("agent.turn: Agent turn started evt=agent.turn.start session_id=%s run_id=%s turn=%s active_runs=%d", sessionID, msg.RunID, turnTrace, activeRuns)
 	defer func() {
 		state := "completed"
 		if ctx.Err() != nil {
@@ -214,6 +214,7 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	sess, err := ws.store.GetSession(sessionID)
 	if err != nil {
 		slog().Printf("run: 会话不存在 %s: %v", sessionID, err)
+		c.failRun(sessionID, msg.RunID, "", "读取会话失败")
 		return
 	}
 
@@ -239,6 +240,7 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	userMsg, err := ws.store.CreateMessage(sessionID, "user", userParts, "", "")
 	if err != nil {
 		slog().Printf("run: 写用户消息失败: %v", err)
+		c.failRun(sessionID, msg.RunID, "", "写入用户消息失败")
 		return
 	}
 	ws.broker.Publish("message", "created", userMsg)
@@ -269,10 +271,11 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	}
 	llm := NewLLMClientWithProxy(prov.BaseURL, prov.APIKey, sel.Model, agentProxyURL(ws.config))
 	llmOpts := LLMOptions{
-		Temperature:     sel.Temperature,
-		TopP:            sel.TopP,
-		ReasoningEffort: sel.ReasoningEffort,
-		ReasoningLevels: modelInfo.ReasoningLevels,
+		Temperature:          sel.Temperature,
+		TopP:                 sel.TopP,
+		ReasoningEffort:      sel.ReasoningEffort,
+		ReasoningLevels:      modelInfo.ReasoningLevels,
+		SupportsFinishReason: prov.SupportsFinishReason,
 	}
 	if modelInfo.MaxOutputTokens > 0 {
 		llmOpts.MaxTokens = modelInfo.MaxOutputTokens
@@ -332,8 +335,10 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	var runErr error
 	cancelled := false
 	repeatedCalls := newRepeatedCallGuard()
-	usedToolThisTurn := false
-	noToolNudges := 0
+	persistence := &messagePersistence{store: ws.store, sessionID: sessionID, runID: msg.RunID}
+	toolsExecuted := false
+	turnHasToolCalls := false
+	incompleteReason := ""
 loop:
 	for step := 1; step <= maxSteps; step++ {
 		if ctx.Err() != nil {
@@ -389,11 +394,53 @@ loop:
 				return
 			}
 			lastPersist = time.Now()
-			_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
+			persistence.checkpoint(assistantMsg)
 		}
 
 		requestMetrics := newModelRequestMetrics(time.Now())
-		stepTok, stepCTok, streamErr := llm.Stream(ctx, llmMsgs, llmOpts, func(d StreamDelta) error {
+		stepOpts := llmOpts
+		stepOpts.ToolsExecuted = toolsExecuted
+		stepOpts.OnStreamEnd = func(observation StreamObservation) {
+			requestMetrics.observeStream(observation)
+			metrics := requestMetrics.snapshot(time.Time{})
+			ttftMS, firstEventMS := int64(-1), int64(-1)
+			if metrics.TTFTMS != nil {
+				ttftMS = int64(*metrics.TTFTMS)
+			}
+			if observation.FirstEventMS != nil {
+				firstEventMS = *observation.FirstEventMS
+			}
+			level := "INFO"
+			if observation.StreamOutcome != "complete" || observation.ErrorKind != "" {
+				level = "WARN"
+			}
+			slog().Printf("%s llm.stream: request finished evt=llm.stream.finish session_id=%s run_id=%s message_id=%s model=%s provider=%s ttft_ms=%d first_event_ms=%d terminal_signal=%s stream_outcome=%s error_kind=%s event_gap_max_ms=%d event_gap_p95_ms=%d idle_timeout_enabled=%v", level, sessionID, msg.RunID, assistantMsg.ID, sel.Model, sel.Provider, ttftMS, firstEventMS, observation.TerminalSignal, observation.StreamOutcome, observation.ErrorKind, observation.EventGapMaxMS, observation.EventGapP95MS, observation.IdleTimeoutEnabled)
+		}
+		stepOpts.OnRetry = func(cause error) error {
+			// 此时尚无正文/推理/工具增量；准备占位、落盘失败记录后才重放。
+			next, createErr := ws.store.CreateMessage(sessionID, "assistant", nil, sel.Model, sel.Provider)
+			if createErr != nil {
+				persistence.finalError = true
+				persistence.report(assistantMsg.ID, "retry_create", createErr)
+				return createErr
+			}
+			updates.Close()
+			requestMetrics.appendFinish(&assistantMsg, "error", time.Now())
+			assistantMsg.Parts[len(assistantMsg.Parts)-1].Data["superseded"] = true
+			persistErr := persistence.finish(assistantMsg)
+			ws.broker.Publish("message", "updated", assistantMsg)
+			if persistErr == nil {
+				slog().Printf("llm.retry: replay without output evt=llm.retry session_id=%s run_id=%s message_id=%s error_kind=%s", sessionID, msg.RunID, assistantMsg.ID, classifyLLMError(cause))
+			}
+			assistantMsg = next
+			finalMsgID = next.ID
+			ws.broker.Publish("message", "created", next)
+			requestMetrics = newModelRequestMetrics(time.Now())
+			updates = newStreamUpdates(ws.broker)
+			lastPersist = time.Now()
+			return persistErr
+		}
+		stepTok, stepCTok, streamErr := llm.Stream(ctx, llmMsgs, stepOpts, func(d StreamDelta) error {
 			requestMetrics.observe(d, time.Now())
 			changed := false
 			if d.Reasoning != "" {
@@ -459,8 +506,7 @@ loop:
 				reason = "canceled"
 			}
 			requestMetrics.appendFinish(&assistantMsg, reason, time.Now())
-			_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
-			ws.store.FinishMessage(assistantMsg.ID)
+			_ = persistence.finish(assistantMsg)
 			ws.broker.Publish("message", "updated", assistantMsg)
 			if cancelled {
 				break loop
@@ -470,6 +516,17 @@ loop:
 		}
 		promptTok += stepTok
 		completionTok += stepCTok
+		turnHasToolCalls = turnHasToolCalls || len(toolOrder) > 0
+		if len(toolOrder) == 0 && (finishReason == "tool_calls" || finishReason == "tool_use") {
+			incompleteReason = "missing_tool_call"
+		} else if len(toolOrder) == 0 && (textPart == nil || textPart.Data["text"] == "") {
+			incompleteReason = "no_visible_output"
+			if finishReason == "length" {
+				incompleteReason = "truncated_without_output"
+			}
+		} else {
+			incompleteReason = ""
+		}
 
 		// 工具调用 part 定型
 		var toolCalls []struct {
@@ -484,23 +541,22 @@ loop:
 			toolCalls = append(toolCalls, struct{ id, name, args string }{id, acc.name.String(), acc.args.String()})
 			assistantMsg.Parts[acc.partIndex] = Part{Type: "tool_call", Data: map[string]any{
 				"id": id, "name": acc.name.String(), "input": acc.args.String(),
-				"provider_executed": false, "finished": true,
+				"provider_executed": false, "finished": finishReason != "length", "is_error": finishReason == "length",
 			}}
-		}
-		if len(toolCalls) > 0 {
-			usedToolThisTurn = true
 		}
 		// finish part
 		fr := "stop"
 		if finishReason == "tool_calls" || finishReason == "tool_use" || len(toolCalls) > 0 {
 			fr = "tool_use"
 		}
+		if finishReason == "length" {
+			fr = "length"
+		}
 		if cancelled {
 			fr = "canceled"
 		}
 		requestMetrics.appendFinish(&assistantMsg, fr, time.Now())
-		_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
-		ws.store.FinishMessage(assistantMsg.ID)
+		persistErr := persistence.finish(assistantMsg)
 		ws.broker.Publish("message", "updated", assistantMsg)
 
 		if len(toolCalls) == 0 {
@@ -524,21 +580,18 @@ loop:
 					}
 				} else {
 					assistantMsg.Parts = append(assistantMsg.Parts, dp)
-					_ = ws.store.UpdateMessageParts(assistantMsg.ID, assistantMsg.Parts)
+					_ = persistence.finalParts(assistantMsg)
 					ws.broker.Publish("message", "updated", assistantMsg)
 				}
 				break loop
 			}
-			if finalText != "" && !usedToolThisTurn && noToolNudges < maxNoToolNudges {
-				noToolNudges++
-				nudge, nerr := ws.store.CreateMessage(sessionID, "user", []Part{
-					{Type: "text", Data: map[string]any{"text": noToolNudge}},
-					{Type: "finish", Data: map[string]any{"reason": "stop", "time": 0}},
-				}, "", "")
-				if nerr == nil {
-					ws.broker.Publish("message", "created", nudge)
-					continue
-				}
+			// 正常文本回复即可结束；未调用工具不构成任务未完成的证据。
+			break loop
+		}
+		if finishReason == "length" || persistErr != nil {
+			// 截断参数或未落盘的调用不能触发副作用，也不能继续用旧 checkpoint 请求模型。
+			if finishReason == "length" {
+				runErr = fmt.Errorf("model output truncated before tool calls completed")
 			}
 			break loop
 		}
@@ -549,6 +602,7 @@ loop:
 				cancelled = true
 				break loop
 			}
+			toolsExecuted = true
 			halted, toolErr := c.executeTool(ctx, sessionID, msg.RunID, toolDefs, tc.id, tc.name, tc.args, repeatedCalls)
 			if toolErr != nil {
 				runErr = toolErr
@@ -560,9 +614,6 @@ loop:
 				break loop
 			}
 		}
-	}
-	if runErr == nil && !cancelled && finalText == "" && finalMsgID != "" {
-		// 空输出检测（无 error、无取消、正文与工具皆无 → empty_output）
 	}
 
 	// 5. token 累计与会话更新
@@ -577,20 +628,26 @@ loop:
 
 	// 6. run_complete（每轮精确一次）
 	rc := RunComplete{
-		SessionID: sessionID,
-		RunID:     msg.RunID,
-		MessageID: finalMsgID,
-		Text:      finalText,
+		SessionID:       sessionID,
+		RunID:           msg.RunID,
+		MessageID:       finalMsgID,
+		Text:            finalText,
+		PersistError:    persistence.finalError,
+		PersistDegraded: persistence.degraded,
 	}
 	if runErr != nil {
 		rc.Error = runErr.Error()
+		rc.ErrorKind = classifyLLMError(runErr)
 		ae := AgentEvent{Type: "error", Error: runErr.Error(), RunID: msg.RunID, SessionID: sessionID}
 		ws.broker.Publish("agent_event", "updated", ae)
 	}
 	if cancelled {
 		rc.Cancelled = true
 	}
-	if runErr == nil && !cancelled && finalText == "" {
+	if runErr == nil && !cancelled {
+		rc.IncompleteReason = incompleteReason
+	}
+	if runErr == nil && !cancelled && finalText == "" && !turnHasToolCalls {
 		// 正文与工具调用皆无
 		rc.EmptyOutput = true
 	}
@@ -781,7 +838,22 @@ func incompleteTodos(ws *workspace, sessionID string) int {
 
 func buildLLMMessages(systemPrompt string, history []Message, supportsImages bool) []LLMMessage {
 	msgs := []LLMMessage{{Role: "system", Content: systemPrompt}}
+	// 工具尚未执行或结果落库失败时，不把悬空调用带入下一次请求。
+	toolResults := map[string]bool{}
 	for _, m := range history {
+		if m.Role == "tool" {
+			for _, part := range m.Parts {
+				if part.Type == "tool_result" {
+					id, _ := part.Data["tool_call_id"].(string)
+					toolResults[id] = true
+				}
+			}
+		}
+	}
+	for _, m := range history {
+		if messageSuperseded(m) {
+			continue
+		}
 		switch m.Role {
 		case "user":
 			var content []map[string]any
@@ -815,7 +887,13 @@ func buildLLMMessages(systemPrompt string, history []Message, supportsImages boo
 				case "text":
 					text.WriteString(p.Data["text"].(string))
 				case "tool_call":
+					if p.Data["finished"] == false || p.Data["is_error"] == true {
+						continue
+					}
 					id, _ := p.Data["id"].(string)
+					if !toolResults[id] {
+						continue
+					}
 					name, _ := p.Data["name"].(string)
 					input, _ := p.Data["input"].(string)
 					calls = append(calls, LLMToolCall{

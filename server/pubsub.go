@@ -76,23 +76,37 @@ func (b *Broker) CloseAll() {
 
 // Publish 广播一个事件（送达所有挂载客户端；无订阅者时丢弃）。
 func (b *Broker) Publish(evType, innerType string, payload any) {
-	// 入队前冻结资源，调用方返回后可继续修改原消息的 slice/map。
+	// payload 在入队前冻结；多个 SSE 订阅者共享惰性生成的 envelope 字节。
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	env := Envelope{Type: evType, Payload: Payload{Type: innerType, Payload: json.RawMessage(raw)}}
+	env := Envelope{
+		Type:    evType,
+		Payload: Payload{Type: innerType, Payload: json.RawMessage(raw)},
+		wire:    &envelopeWire{},
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for id, ch := range b.subs {
 		select {
 		case ch <- env:
 		default:
-			// 队列已满时关闭订阅；消费者读完有序前缀后收到 EOF 并重连拉快照。
+			// 队列已满时关闭订阅；消费者读完有序前缀后 EOF，桌面重连并拉快照。
 			delete(b.subs, id)
 			close(ch)
 		}
 	}
+}
+
+func (e Envelope) jsonBytes() ([]byte, error) {
+	if e.wire == nil {
+		return json.Marshal(e)
+	}
+	e.wire.once.Do(func() {
+		e.wire.data, e.wire.err = json.Marshal(e)
+	})
+	return e.wire.data, e.wire.err
 }
 
 // ServeSSE 处理一个 SSE 长连接（GET /events）。写失败或连接断开即结束并摘除客户端。
@@ -119,7 +133,7 @@ func (b *Broker) ServeSSE(w http.ResponseWriter, r *http.Request, clientID strin
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(env)
+			data, err := env.jsonBytes()
 			if err != nil {
 				continue
 			}
