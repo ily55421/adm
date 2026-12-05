@@ -37,18 +37,21 @@ type DesktopInfo struct {
 }
 
 type App struct {
-	ctx          context.Context
-	mu           sync.Mutex
-	serverOp     sync.Mutex
-	child        *managedChild
-	shared       bool
-	lastError    string
-	dataDir      string
-	baseDir      string
-	agentDir     string
-	logDir       string
-	logFile      string
-	debugLogging bool
+	ctx                    context.Context
+	mu                     sync.Mutex
+	serverOp               sync.Mutex
+	child                  *managedChild
+	shared                 bool
+	lastError              string
+	dataDir                string
+	baseDir                string
+	agentDir               string
+	logDir                 string
+	logFile                string
+	debugLogging           bool
+	browserAutomation      *browserAutomationManager
+	browserWorkspace       browserWorkspaceHost
+	browserWorkspaceClosed bool
 }
 
 func NewApp() *App { return &App{} }
@@ -68,6 +71,12 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	if err := a.closeBrowserWorkspace(); err != nil {
+		fmt.Fprintf(os.Stderr, "关闭内嵌浏览器失败：%v\n", err)
+	}
+	if err := a.closeBrowserAutomation(); err != nil {
+		fmt.Fprintf(os.Stderr, "停止浏览器自动化失败：%v\n", err)
+	}
 	if err := a.stopOwnedServer(); err != nil {
 		fmt.Fprintf(os.Stderr, "停止 Agent server 失败：%v\n", err)
 	}
@@ -282,7 +291,7 @@ func applicationDirsFor(goos, home, localAppData, xdgDataHome string) (dataDir, 
 
 func singleInstanceLock(app *App) *options.SingleInstanceLock {
 	return &options.SingleInstanceLock{
-		UniqueId: "com.admx.admapp",
+		UniqueId: "com.admx.admapp" + isolatedInstanceSuffix(),
 		OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
 			if app.ctx != nil {
 				wailsruntime.WindowUnminimise(app.ctx)
@@ -306,8 +315,12 @@ func main() {
 		Menu:               menu.NewMenuFromItems(menu.AppMenu(), menu.EditMenu()),
 		SingleInstanceLock: singleInstanceLock(app),
 		OnStartup:          app.startup,
-		OnShutdown:         app.shutdown,
-		Bind:               []interface{}{app},
+		OnBeforeClose: func(_ context.Context) bool {
+			_ = app.closeBrowserWorkspace()
+			return false
+		},
+		OnShutdown: app.shutdown,
+		Bind:       []interface{}{app},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ADMX Go WebView 启动失败：%v\n", err)

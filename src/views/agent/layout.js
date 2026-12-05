@@ -1,16 +1,18 @@
-// 会话工作台的导航与浮层；业务控件保留原有事件和状态归属。
+// 会话工作台的导航与插件面板；业务控件保留原有事件和状态归属。
 import { t as _t } from "../../i18n.js";
 
 /** @param {HTMLElement} host @returns {() => void} */
 export function bindAgentLayout(host) {
-  var root = host.querySelector(".agent-root");
-  var sidebar = host.querySelector("#agent-sidebar");
-  var sidebarToggle = host.querySelector("#agent-sidebar-toggle");
-  var tools = host.querySelector("#agent-tools-section");
-  var more = host.querySelector("#agent-composer-extra");
-  var moreToggle = host.querySelector("#agent-composer-more");
+  /** @param {string} selector @returns {HTMLElement | null} */
+  var find = function(selector) { return host.querySelector(selector); };
+  var root = find(".agent-root");
+  var sidebar = find("#agent-sidebar");
+  var sidebarToggle = find("#agent-sidebar-toggle");
+  var tools = find("#agent-tools-section");
+  var more = find("#agent-composer-extra");
+  var moreToggle = find("#agent-composer-more");
   if (!root || !sidebar || !sidebarToggle || !tools || !more || !moreToggle) return function() {};
-  var toolsOpener = host.querySelector("#agent-tools-toggle");
+  var toolsOpener = find("#agent-tools-toggle");
   var storageKey = "admx_agent_sidebar_collapsed_v1";
 
   function setSidebar(collapsed) {
@@ -28,6 +30,8 @@ export function bindAgentLayout(host) {
 
   function setTools(open, returnFocus) {
     tools.hidden = !open;
+    root.classList.toggle("agent-plugins-open", open);
+    host.dispatchEvent(new CustomEvent("agent-plugins-visibility", { detail: { open: open } }));
     host.querySelectorAll("[data-agent-tools-toggle]").forEach(function(btn) { btn.setAttribute("aria-expanded", String(open)); });
     if (!open && returnFocus && toolsOpener) toolsOpener.focus();
   }
@@ -42,16 +46,16 @@ export function bindAgentLayout(host) {
     if (target.closest("#agent-sidebar-toggle")) {
       setSidebar(!root.classList.contains("agent-sidebar-collapsed"));
     } else if (target.closest("[data-agent-tools-toggle]")) {
-      toolsOpener = target.closest("[data-agent-tools-toggle]");
+      toolsOpener = /** @type {HTMLElement} */ (target.closest("[data-agent-tools-toggle]"));
       setMore(false, false);
-      var outline = host.querySelector("#agent-outline-fab.active");
+      var outline = find("#agent-outline-fab.active");
       if (outline) outline.click();
       setTools(tools.hidden, false);
-      if (!tools.hidden) tools.querySelector("#agent-tools-close").focus();
+      if (!tools.hidden) find("#agent-tools-close").focus();
     } else if (target.closest("#agent-tools-close")) {
       setTools(false, true);
     } else if (target.closest("#agent-composer-more")) {
-      setTools(false, false);
+      if (window.innerWidth < 1100) setTools(false, false);
       setMore(more.hidden, false);
     } else if (target.closest("#agent-outline-fab")) {
       setTools(false, false);
@@ -66,11 +70,11 @@ export function bindAgentLayout(host) {
     var target = e.target instanceof Element ? e.target : null;
     if (!target) return;
     if (window.innerWidth <= 560 && !root.classList.contains("agent-sidebar-collapsed") && !sidebar.contains(target) && !target.closest("#agent-sidebar-toggle")) setSidebar(true);
-    if (!tools.hidden && !tools.contains(target) && !target.closest("[data-agent-tools-toggle]")) setTools(false, false);
+    if (window.innerWidth < 1100 && !tools.hidden && !tools.contains(target) && !target.closest("[data-agent-tools-toggle]")) setTools(false, false);
     if (!more.hidden && !more.contains(target) && !target.closest("#agent-composer-more")) setMore(false, false);
   }
   function onKeydown(e) {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.defaultPrevented) return;
     if (!more.hidden) setMore(false, more.contains(document.activeElement));
     if (!tools.hidden) setTools(false, tools.contains(document.activeElement));
     if (window.innerWidth <= 560 && !root.classList.contains("agent-sidebar-collapsed")) {

@@ -1,6 +1,8 @@
 // Agent 视图模板（含 <style>，选择器统一 .agent-/agent- 前缀 + .agent-root 容器）
 import { t as _t } from "../../i18n.js";
 import { redesignStyles } from "./redesign_styles.js";
+import { browserPanelTemplate } from "./browser_template.js";
+import { pluginStyles } from "./plugin_styles.js";
 
 /** 装饰性线条图标，按钮名称仍由原有文案及 aria-label 提供。 @param {string} content */
 function agentIcon(content) {
@@ -1941,6 +1943,7 @@ export const template = `
   }
 
   ${redesignStyles}
+  ${pluginStyles}
 </style>
 
 <div class="agent-root">
@@ -1994,28 +1997,6 @@ export const template = `
         </div>
       </header>
 
-      <section class="tools-section" id="agent-tools-section" aria-label="${_t("工具与扩展")}" hidden>
-        <div class="tools-header">
-          <span>${_t("工具与扩展")}</span>
-          <span class="tools-header-right">
-            <span class="tools-count" id="agent-tools-count">0</span>
-            <button class="tools-add-btn" id="agent-mcp-add-btn" title="${_t("添加 MCP")}">＋ ${_t("添加 MCP")}</button>
-            <button class="agent-icon-btn" id="agent-tools-close" type="button" aria-label="${_t("关闭工具面板")}">${agentIcons.close}</button>
-          </span>
-        </div>
-        <div class="tools-tabs" id="agent-tools-tabs">
-          <button class="tools-tab active" type="button" data-tab="skill">Skill</button>
-          <button class="tools-tab" type="button" data-tab="lsp">LSP</button>
-          <button class="tools-tab" type="button" data-tab="mcp">MCP</button>
-          <button class="tools-tab" type="button" data-tab="session">${_t("会话")}</button>
-        </div>
-        <div class="tools-list" id="agent-tools-list">
-          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
-          <div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div>
-        </div>
-        <label class="tools-autofix" id="agent-lsp-autofix-row"><input type="checkbox" id="agent-lsp-autofix"><span>${_t("启动失败时自动安装修复")}</span></label>
-        <div class="tools-list" id="agent-session-tools" style="display:none; overflow-y:auto;"></div>
-      </section>
 
       <!-- 消息列表 (滚动区域) -->
       <div class="msg-area-wrap">
@@ -2144,6 +2125,27 @@ export const template = `
       </div>
       </div>
     </div>
+    <section class="tools-section" id="agent-tools-section" aria-label="${_t("插件面板")}" hidden>
+      <div class="tools-header">
+        <span>${_t("插件面板")}</span>
+        <span class="tools-header-right">
+          <span class="tools-count" id="agent-tools-count">0</span>
+          <button class="tools-add-btn" id="agent-mcp-add-btn" title="${_t("添加 MCP")}">＋ ${_t("添加 MCP")}</button>
+          <button class="agent-icon-btn" id="agent-tools-close" type="button" aria-label="${_t("关闭插件面板")}">${agentIcons.close}</button>
+        </span>
+      </div>
+      <div class="tools-tabs" id="agent-tools-tabs" role="tablist" aria-label="${_t("插件分类")}">
+        <button class="tools-tab active" type="button" data-tab="skill" role="tab" aria-selected="true">Skill</button>
+        <button class="tools-tab" type="button" data-tab="lsp" role="tab" aria-selected="false">LSP</button>
+        <button class="tools-tab" type="button" data-tab="mcp" role="tab" aria-selected="false">MCP</button>
+        <button class="tools-tab" type="button" data-tab="session" role="tab" aria-selected="false">${_t("会话")}</button>
+        <button class="tools-tab" type="button" data-tab="browser" role="tab" aria-selected="false">${_t("浏览器")}</button>
+      </div>
+      <div class="tools-list" id="agent-tools-list"><div class="skeleton-tool-item"><span class="skeleton-dot"></span><div class="skeleton-line"></div></div></div>
+      <label class="tools-autofix" id="agent-lsp-autofix-row" style="display:none"><input type="checkbox" id="agent-lsp-autofix"><span>${_t("启动失败时自动安装修复")}</span></label>
+      <div class="tools-list" id="agent-session-tools" style="display:none;overflow-y:auto;"></div>
+      ${browserPanelTemplate}
+    </section>
   </div>
 
   <!-- 初始化进度条：init() 期间显示当前阶段文案，结束后收起（由 ui.js 控制） -->

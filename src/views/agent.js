@@ -13,8 +13,7 @@ import { renderMessages, syncWorkingIndicator, onAreaScroll, scrollChatToBottom,
 import { sendMessage, cancelCurrentRun, sendMessageWithFiles } from "./agent/send.js";
 import { setupSSEListener, cancelScheduledLoadTools, cancelRunCompleteFallback, cancelDiscardFallback } from "./agent/sse.js";
 import { syncModeToServer } from "./agent/permission.js";
-import { loadTools, activateToolsTab } from "./agent/tools.js";
-import { loadSessionTools } from "./agent/session_tools.js";
+import { loadTools } from "./agent/tools.js";
 import { switchModel, refreshServerProviders, resolveAgentModel, updateModelDropdown, updateModelBtn, refreshAgentInfo, setAddCloudModelHandler } from "./agent/model.js";
 import { enableAutoCompact, updateWorkspaceSelector, validateWorkDirs } from "./agent/workspace.js";
 import { addWorkDir, closeWorkspaceMenu } from "./agent/ws_tree.js";
@@ -29,6 +28,7 @@ import { bindDecisionModeEvents, updateDecisionModeUI } from "./agent/decision_m
 import { bindReasoningSelectorEvents, updateReasoningUI } from "./agent/reasoning.js";
 import { initProjectMemoryUI } from "./agent/memory.js";
 import { bindAgentLayout } from "./agent/layout.js";
+import { bindPluginPanel } from "./agent/plugin_panel.js";
 
 // ===== 初始化 =====
 //
@@ -197,43 +197,9 @@ async function _doInit(seq) {
   ]);
   if (seq !== S.initSeq) return;
 
-  // ===== Phase F: UI 收尾 =====
-  // 每次挂载从默认 Skill tab 开始，避免上次页面离开时的 session tab 状态与新 DOM 不一致。
+  // 面板事件随挂载统一绑定，初始化只重置默认页签。
   S.toolsTab = "skill";
-  document.getElementById("agent-tools-list").style.display = "";
-  document.getElementById("agent-session-tools").style.display = "none";
-  var onSessionToolsConversationChanged = function() {
-    if (S.toolsTab === "session") loadSessionTools();
-  };
-  document.addEventListener("agent-conversation-changed", onSessionToolsConversationChanged);
-  S.unlisteners.push(function() {
-    document.removeEventListener("agent-conversation-changed", onSessionToolsConversationChanged);
-  });
-  var toolsTabs = document.getElementById("agent-tools-tabs");
-  if (toolsTabs) {
-    toolsTabs.addEventListener("click", function(e) {
-      var target = /** @type {HTMLElement} */ (e.target);
-      var tab = target.closest ? target.closest(".tools-tab") : null;
-      if (!tab) return;
-      var mode = tab.getAttribute("data-tab");
-      if (!mode || mode === S.toolsTab) return;
-      if (mode === "session") {
-        S.toolsTab = "session";
-        toolsTabs.querySelectorAll(".tools-tab").forEach(function(t) {
-          t.classList.toggle("active", t.getAttribute("data-tab") === "session");
-        });
-        document.getElementById("agent-tools-list").style.display = "none";
-        var sessionPanel = document.getElementById("agent-session-tools");
-        sessionPanel.style.display = "block";
-        loadSessionTools();
-        return;
-      }
-      var sessionPanel = document.getElementById("agent-session-tools");
-      if (sessionPanel) sessionPanel.style.display = "none";
-      document.getElementById("agent-tools-list").style.display = "";
-      activateToolsTab(mode);
-    });
-  }
+  document.dispatchEvent(new CustomEvent("agent-tools-tab-activated"));
 
   updateModelDropdown();
   updateSettingsUI();
@@ -1006,6 +972,7 @@ export default {
     root.innerHTML = template;
     bindEvents();
     S.unlisteners.push(bindAgentLayout(root));
+    S.unlisteners.push(bindPluginPanel(root));
     updateRoundMaxHeight();
     startStallWatchdog();
     window.addEventListener("resize", onResizeUpdateRoundMaxHeight);

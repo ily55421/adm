@@ -15,7 +15,7 @@ func defaultPipePath() (string, error) {
 			return "", err
 		}
 		// Windows Go user.Current().Uid 返回当前用户的 SID，与桌面端命名管道契约相同。
-		return `\\.\pipe\admxAgent-` + current.Uid + ".sock", nil
+		return `\\.\pipe\admxAgent-` + current.Uid + isolatedInstanceSuffix() + ".sock", nil
 	}
 	uid := fmt.Sprint(os.Getuid())
 	dir := os.Getenv("XDG_RUNTIME_DIR")

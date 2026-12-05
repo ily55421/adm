@@ -357,6 +357,7 @@ export function activateToolsTab(tab) {
   var autoRow = document.getElementById("agent-lsp-autofix-row");
   if (autoRow) autoRow.style.display = tab === "lsp" ? "flex" : "none";
   renderToolsList();
+  document.dispatchEvent(new CustomEvent("agent-tools-tab-activated"));
 }
 
 // ===== MCP / LSP 运行时操作（契约见 doc/server-api.md §6、§11）=====
