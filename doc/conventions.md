@@ -6,8 +6,8 @@
 
 - admAgent api文档在 `doc/server-api.md`
 - llama-server cli 启动参数文档  windows在`doc/llamacpp.txt`，  macos在 `doc/llamacpp-macos.txt`
-- `server/` 是 ADMX 交付 Agent server 的源码，按当前任务可修改；旧官方 `adm-binaries/` 归档只作历史参考，不参与构建或推送。
-- **改动必须区分桌面端和 ADMX 源码 server**：桌面端是 `src/` + `src-tauri/`，服务端是 `server/`；`desktop/` 冻结且本地 `adm-binaries/` 旧归档不得用于本版构建。
+- `server/` 是 ADMX Agent server 源码；新桌面宿主位于 `desktop-go/`，Go 构建编排位于 `cmd/build/`。旧官方 `adm-binaries/` 只作历史参考，不参与构建或推送。
+- **改动必须区分新桌面宿主、既有业务基线与服务端**：新宿主为 `desktop-go/` + `cmd/build/`；既有完整 UI/Rust 基线为 `src/` + `src-tauri/`；Agent server 为 `server/`。`desktop/` 冻结，不用于本版构建。
 
 ## 文档同步更新（强制）
 
@@ -17,14 +17,17 @@
 
 | 改动落点 | 必须同步更新 |
 | --- | --- |
-| 外壳 / 视图模块 / 路由 / IPC 调用方式（`src/index.html`、`src/views/*.js`、`jsconfig.json`、`src/types.d.ts`） | [frontend-architecture.md](frontend-architecture.md) |
+| Go/Wails 宿主与 Vue 骨架（`desktop-go/**`） | [frontend-architecture.md](frontend-architecture.md) + [build-and-release.md](build-and-release.md) |
+| Go 构建编排（`cmd/build/**`、根 `package.json`） | [build-and-release.md](build-and-release.md) |
+| 新宿主 UI/IPC 功能迁移、当前能力边界 | [frontend-architecture.md](frontend-architecture.md) + [go-desktop-migration-plan.md](go-desktop-migration-plan.md) |
+| 旧版外壳 / 视图模块 / IPC 基线（`src/index.html`、`src/views/*.js`、`src-tauri/**`） | [frontend-architecture.md](frontend-architecture.md)；后续迁移时同步对应主题文档 |
 | Agent 视图交互与状态（`src/views/agent/` 的 store / render / ui / sse / autocontinue / workspace 等） | [frontend-agent-conventions.md](frontend-agent-conventions.md) |
 | 剪贴板粘贴、PDF 附件（`attach.js`、`pdf.js`、`pdf_batch.js`、`src/vendor/pdfjs`、Rust 侧 `read_clipboard_files` / `clipboard_*`） | [attachments.md](attachments.md) |
-| `src-tauri/src/**`（除 docker 与构建链路：自升级、下载、运行库预检、平台差异） | [rust-backend.md](rust-backend.md) |
+| `src-tauri/src/**` 旧 Rust 实现（除 docker 与构建链路） | [rust-backend.md](rust-backend.md) |
 | Docker 部署的模型（图片生成 / 文本生成语音）链路与模型页卡片流程（`docker_model.rs`、`model_list.js`） | [docker-image-models.md](docker-image-models.md) |
 | Agent 设置项与开关写入链路（`settings.rs` / `agent.rs` 的 `sync_*`、`settings_dialog.js`、`cloud_models.js`、`memory.js`、模型下拉） | [agent-settings.md](agent-settings.md) |
 | ADMX 源码 Agent server 行为与契约（`server/**`） | [source-agent-server.md](source-agent-server.md) |
-| CI、源码 sidecar 构建与发布链路（`build.yml`、`build-agent-server.mjs`、`tauri.conf.json`） | [build-and-release.md](build-and-release.md) + [source-agent-server.md](source-agent-server.md) |
+| CI、源码 sidecar 构建与发布链路（`.github/workflows/build.yml`、`cmd/build/**`、`desktop-go/wails.json`） | [build-and-release.md](build-and-release.md) + [source-agent-server.md](source-agent-server.md) |
 | 服务端构建身份快照（`scripts/server-baseline.ps1`、`doc/admx-server-baseline.json`） | [build-and-release.md](build-and-release.md)；JSON 是 0.8.4 官方二进制历史基线 |
 | 调试日志标记、工作边界与流程约定 | 本文件 |
 | HTTP API 端点 / 字段（`server/server.go`、`server/proto.go`） | [server-api.md](server-api.md) |

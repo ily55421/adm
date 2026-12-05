@@ -1,31 +1,53 @@
 # 构建与发布
 
-> 范围：从 `server/` Go 源码构建随 Tauri 包交付的 Agent 服务端、CI 与各平台发布链路。
+> 当前桌面构建主线为 `cmd/build/` + `desktop-go/`（Go 1.26.4、Wails v2.17.1、Vue 3/Vite）；`server/` Agent server 仍作为独立子进程嵌入交付。现有完整业务 UI 与 Rust/Tauri 功能尚未迁完，本文件描述新宿主构建切片，不代表桌面功能等价替换已完成。
 
 ---
 
-## 源码服务端交付
+## 工具链与命令
 
-- **唯一交付来源**：Tauri beforeDev/beforeBuild 调用 `scripts/build-agent-server.mjs`，按 Tauri target 从 `server/cmd/admAgent` 交叉编译为 `src-tauri/binaries/admxAgent-<target-triple>[.exe]`，再由 `bundle.externalBin` 打入安装包。Rust 启动源码编译出的独立本地子进程，并通过命名管道 / Unix socket 提供 HTTP 与 SSE；没有下载官方预编译二进制的步骤。
-- `server/` 为 Go 模块，开发测试在该目录执行 `go test ./... -count=1`；单独重编用 `pnpm agent:build`。目标平台必须有对应 Go `GOOS` / `GOARCH` 与 Tauri Rust target。
-- Windows 覆盖验证使用 GNU Rust target 时设置 `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu`，并将 WinLibs 加入 PATH；默认 MSVC 配方需 MSVC 工具链。
-- 服务端配置目录由 `ADMAGENT_GLOBAL_DATA` 显式提供，工作区数据库在 `<workdir>/.admx/admx.db`。旧 `.admAgent/admAgent.db` 迁移及配置留存须单独实测，不以旧版本 sidecar 基准代替。
-- 本文件不推送、不覆盖用户本地 `adm-binaries/`。`doc/admx-server-baseline.json` 是 ADMX 0.8.4 官方二进制历史快照；本版源码 sidecar 基准用 `scripts/server-baseline.ps1 -TargetTriple x86_64-pc-windows-gnu` 另行采集。
-- 交付只依赖本仓库 `server/` 源码及 `server/go.mod` / `server/go.sum`；不从 `adm-binaries` 下载、挑选或推送预编译二进制。`adm-binaries/` 本地 clone 如存在，保留为用户数据但不参加构建。
-- 可单独编译：`pnpm agent:build`。构建钩子会自动按当前 Tauri target 重编译，Git 忽略 `src-tauri/binaries/` 下的产物。
-- 服务端数据由 Rust 通过 `ADMAGENT_PIPE` 与 `ADMAGENT_GLOBAL_DATA` 指定，数据库为工作区 `.admx/admx.db`；覆盖安装前必须验证既有配置与旧 `.admAgent/admAgent.db` 迁移行为，不得以旧官方 sidecar 基准代替。
-- `doc/admx-server-baseline.json` 保留为旧官方二进制 `0.8.4` 历史快照，不代表 `0.8.5` 源码 sidecar 的构建或安装证据。
+- 根构建编排与 `desktop-go/go.mod` 均声明 `go 1.26.0`、`toolchain go1.26.4`；CI 安装 Go 1.26.4，桌面构建子命令显式固定 `GOTOOLCHAIN=go1.26.4`。Wails CLI 固定 v2.17.1，缓存在 `Temp/cache/go-bin/` 并带版本标记。
+- Vue SFC 与 TypeScript 由 Node 22、pnpm 9、Vite 编译；Go 统一编排，不替代 Node 前端编译。源码位于 `desktop-go/frontend/`，Vite 输出 `frontend/dist/`，由 Go `embed` 嵌入。
+- `pnpm desktop:dev`：启动 Wails 开发模式与 Vue Vite watcher。
+- `pnpm desktop:build`：构建默认平台；Windows 使用 `pnpm desktop:build:windows` 生成 NSIS 安装器；macOS/Linux 使用 `pnpm desktop:build:macos`、`pnpm desktop:build:linux`。
+- `pnpm typecheck`：Vue 类型检查；`pnpm agent:build`：从本仓库 `server/` 构建当前平台 Agent server；根 `cmd/build/` 统一驱动前端检查、Wails bindings 和桌面构建。
+- Wails v2.17.1 的 Linux cgo 默认依赖 WebKitGTK 4.0 与 GTK 3 开发包；Windows 需可用 MinGW GCC 和 NSIS `makensis`，CI 先检查 `gcc.exe` 命令，再在 Chocolatey MinGW 安装目录按文件搜索并将实际可执行文件所在目录加入 PATH；macOS 需 Xcode command-line tools。Wails 找不到 `makensis` 时只发 warning，因此 Go 构建器会在命令结束后检查 `desktop-go/build/bin/ADMX-amd64-installer.exe` 存在且非空。
 
-## Linux 打包与更新链路
+## 源码 Agent server 交付
 
-- **Linux 打包 / 更新链路**：`tauri.conf.json` 的 `bundle.linux.deb.depends` 必须显式写（Tauri 2 不再用 dpkg-shlibdeps 自动推导依赖，留空会导致 `apt install ./adm.deb` 后缺 webkit2gtk 起不来）：`libwebkit2gtk-4.1-0`、`libgtk-3-0 | libgtk-3-0t64`（24.04 起改名为 t64，用 alternative 兼容）、`libayatana-appindicator3-1`（托盘，dlopen 加载，推导不到）。`lib.rs` 的托盘创建失败**不再阻断启动**（Linux 无 StatusNotifier 宿主时只打日志）。`types.rs` 的 `UpdateInfo` 有 `linux` 字段（`check_update` 的 linux 分支取它），update.json 需补 `"linux": {"appUrl","content"}` 才能在 Linux 上提示更新。
+- 唯一来源为本仓库 `server/cmd/admAgent`，构建器按 `os/arch` 交叉编译并暂存至 `Temp/cache/go-desktop/`；不使用或覆盖 `adm-binaries/`。
+- Agent server 作为独立子进程运行；进程间仍通过 Windows named pipe / macOS、Linux Unix socket 提供 HTTP 与 SSE。宿主探测 `/v1/health`，只停止本实例创建的子进程；发现共享实例时仅复用，不接管或关闭。
+- 桌面构建时将当前平台 sidecar 临时注入 `desktop-go/frontend/public/admxAgent.bin` 与 `frontend/dist/admxAgent.bin`。`frontend/dist/` 由构建器从 `src/`（业务前端）复制，并写入 `tauri-shim.js`、在 `index.html` 的 `</head>` 前注入该脚本；`wails.json` 已移除 `frontend:*` 钩子，`wails build` 不再运行 Vite。构建前的 `frontend/dist/` 被同盘暂存，构建成功或失败后按原目录树恢复；sidecar 文件恢复错误会让构建失败，不再静默忽略。
+- Windows Agent 配置目录为 `%LOCALAPPDATA%\admAgent`；macOS/Linux 为 `~/.config/admAgent`。宿主通过 `ADMAGENT_PIPE`、`ADMAGENT_GLOBAL_DATA`、`ADMAGENT_LOG_DIR`、`ADMAGENT_DESKTOP_LOG` 配置服务端。
 
-## 构建与发布
+## 数据目录与迁移限制
 
-- CI：`.github/workflows/build.yml` — 标签触发（`v*`）。构建前按 `server/go.mod` 安装 Go，随后 Tauri 钩子编译服务端。三个平台：Windows x64（NSIS，自签名）、macOS aarch64（DMG，自签名）、Linux x86_64（`ubuntu-22.04` + deb/AppImage；用 22.04 是因为 AppImage 的 linuxdeploy 需要较老 glibc，构建前 apt 安装 webkit2gtk-4.1 等系统依赖）。
-- 新增平台时同步更新 `scripts/build-agent-server.mjs` 的 target 映射、Tauri target 与 CI matrix。
-- 服务端代码变更后，在 `server/` 执行 `go test ./... -count=1`；发布构建验证 sidecar 来源时记录其模块信息与 SHA-256。旧 `adm-binaries` 基准仅用于比较历史。
-- **发布前手动跑一次 Agent 行为 eval**：该仓库当前没有 `admAgent/` eval CLI；服务端契约回归由 `server/` Go tests 与 parity harness 验证，不调用上游二进制 eval。
-- **发布前手动跑一次 agent 行为 eval**：`admAgent/scripts/eval.sh`（Windows `admAgent\scripts\eval.ps1`），退出码 `0` 通过 / `1` 回归（需查 `out/eval/summary.md` 的翻转表再决定是否发） / `2` 跳过（无云端模型）。**eval 不接入构建链路**，`build.ps1` / `build.sh` 不会自动调用它，漏跑等于没有门禁。规则见 [admAgent-eval-harness-plan.md](admAgent-eval-harness-plan.md)。
-- 发布：`pnpm tauri:build:<平台>` 然后 `pnpm sign:<平台>`。
-- 图标：ADMX 分支用 `pnpm tauri icon src-tauri/icons/source.svg` 从矢量源生成全套（ico/icns/PNG/Square*Logo）；上游遗留的 `python scripts/generate-icons.py`（PIL 从 source.png 缩放）保留但不再使用，见 [admx-fork-rebrand.md](admx-fork-rebrand.md)。
+- Windows 宿主数据与运行时文件使用 `%LOCALAPPDATA%\ADMX`（若环境变量缺失，回退到用户目录下 `AppData\Local\ADMX`）；Agent 配置仍使用相邻的 `%LOCALAPPDATA%\admAgent`。模型/资源 base dir 使用用户 home。
+- macOS 宿主数据目录为 `~/Library/Application Support/com.admx.admapp`；Linux 默认 `~/.local/share/com.admx.admapp`，遵守 `XDG_DATA_HOME` 覆盖。两平台的模型/资源 base dir 与 app data 一致，以匹配既有 Tauri `get_base_dir()` 语义。
+- 桌面日志位于宿主数据目录的 `adm_api_debug.jsonl`；服务端日志由 `ADMAGENT_LOG_DIR` 控制。测试不得读取或写入真实用户配置。
+- **旧数据尚未迁移**：旧 Tauri Windows 版本可能把模型/资源放在可执行文件附近的资源目录；新 Go 宿主尚未自动迁移这些文件。覆盖安装前必须实现并验证迁移映射、冲突策略与回滚，不可仅凭路径测试声称数据兼容。
+
+## 平台产物
+
+- Windows x64：`desktop-go/build/bin/ADMX.exe` 与 `desktop-go/build/bin/ADMX-amd64-installer.exe`（NSIS）。本机缺少 `makensis` 时只能验证主程序，不能声称已生成安装器。
+- Windows 安装器使用**用户级**安装范围（`-installscope user`）：装到 `%LOCALAPPDATA%\Programs\ADMX`，快捷方式写入当前用户桌面与开始菜单，会覆盖桌面同名的旧版 `ADMX.lnk`。Wails 默认的机器级安装只写公共桌面，用户桌面会残留指向旧版 Tauri 的图标；旧 Tauri 进程窗口隐藏时，表现就是“点图标没有任何界面”。
+- macOS arm64：CI 使用 `macos-15` runner 构建 `desktop-go/build/bin/ADMX.app`，并在构建前校验原生 `arm64`、Go host 架构和 Xcode command line tools；随后压缩为 `ADMX-darwin-arm64.zip`。runner 配置已核对，但 CI 尚需真实运行。签名脚本只做 ad-hoc 签名/隔离属性处理，不等同于 Developer ID 公证。
+- Linux x64：`desktop-go/build/bin/ADMX-linux-amd64`；CI 以 `ADMX-linux-amd64.tar.gz` 交付。Wails v2.17.1 当前链路不生成 deb/AppImage，因此不承诺这两种格式。
+- `.github/workflows/build.yml` 在平台矩阵中测试 Go 宿主、构建器与 `server/`，分别上传构建产物，再由单独 release job 汇总到 GitHub Release。
+
+## 验证命令
+
+- 宿主：在 `desktop-go/` 执行 `go test ./... -count=1`
+- 构建器：`go test ./cmd/build -count=1`
+- Vue：`pnpm typecheck`
+- Agent server：在 `server/` 执行 `go test ./... -count=1`
+- Windows 主程序可用 `go run ./cmd/build build windows/amd64` 验证；NSIS 安装器须运行 `go run ./cmd/build nsis` 并检查安装器文件。
+
+## 迁移边界
+
+- 业务界面直接复用 `src/`（无构建静态 ESM），由 `tauri-shim.js` 把 `invoke`/`listen` 适配到 Go 命令层。已迁移：设置读写（`config.json` 透传并同步 `admAgent.json` 关键开关）、Agent 服务控制与 `agent_http_request`/SSE 转发、工作区与工作目录、会话与消息、附件与剪贴板、打开链接/目录/文件对话框、技能与 MCP 列表、项目记忆。未迁移并显式报错：模型管理与 llama.cpp、Docker 模型、iLink、应用自更新、LSP 一键修复、技能商店安装。
+- 云端模型管理按桌面端契约实现：`admAgent.json` 的 `providers` 是**对象映射**（`key → provider`，跳过自动管理的 `local`）；`add/update` 写 `{name, base_url, type:"openai-compat", api_key, models:[{id, name, ctx_size, context_window, supports_images, can_reason, reasoning_levels, default_reasoning_effort}]}`，`model_id` 必填且保留大小写；`probe_models_endpoint` 返回**模型 ID 数组**（解析 `{"data":[{"id":…}]}` 或直接数组，10s 超时）。
+- Agent 事件流（`agent_subscribe_events`）必须先用 `http.ReadResponse` 解码服务端的 **chunked** SSE，再逐行提取 `data:`；直接裸读原始流会把 chunk 长度行夹进事件正文，长事件被截断后整条丢失，界面表现为服务端已完成却永远停在“正在工作”。回归测试见 `desktop-go/sse_test.go`（含跨 chunk 边界与真实管道路径）。
+- `desktop-go/frontend/` 的 Vue 3 验证页仍保留在仓库（类型检查照跑），但不再进入打包链路；打包使用 `src/` 业务界面。
+- 历史 `src-tauri/` bundle 规则、Linux deb/AppImage 依赖和旧 sidecar 路径不属于当前 Go 构建链；迁移未完成前保留作参考，不由新入口调用。
+- `doc/admx-server-baseline.json` 是旧官方二进制历史快照，不代表当前源码 Agent server 的构建或安装证据；当前桌面构建仅依赖 `server/` 与 Go module 文件。

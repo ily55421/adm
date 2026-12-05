@@ -1,0 +1,14 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "ADMX",
+  "outputfilename": "ADMX",
+  "author": {
+    "name": "ADMX"
+  },
+  "info": {
+    "companyName": "ADMX",
+    "productName": "ADMX",
+    "productVersion": "0.8.5",
+    "copyright": "Copyright © ADMX"
+  }
+}

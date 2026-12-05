@@ -2,6 +2,14 @@
 
 > 范围：`src/` 的 SPA 结构（视图模块 / 样式隔离 / 类型检查）、Tauri IPC 约定，以及多 workspace 并发与 Agent server 模式的跨端分工。
 
+## 当前迁移阶段（Go/Wails/Vue）
+
+- 新桌面壳位于 `desktop-go/`，使用 Wails v2.17.1 + Go 1.26.4。打包时由 `cmd/build/` 把 `src/`（业务前端，无构建静态 ESM）复制到 `frontend/dist/` 并注入 `tauri-shim.js`，由 Go `embed` 内嵌；`tauri-shim.js` 把 `invoke`/`listen` 适配到 `main.App.TauriInvoke` 与 Wails 事件。
+- `desktop-go/frontend/` 的 Vue 3 验证页保留但不再进入打包链路；打包使用 `src/` 完整业务界面。本文后续 Tauri IPC/视图说明记录该业务基线的契约，Go 命令层逐项迁移，未迁移命令在界面返回显式错误。
+- Agent server 仍是独立本地子进程，经 named pipe / Unix socket 提供 HTTP/SSE；新 Go 宿主仅管理自己启动的进程，共享实例只复用。迁移过程不得把 Agent server 合并进 GUI 进程。
+- macOS/Linux 宿主 app data 使用用户应用数据目录，Windows 宿主使用 `%LOCALAPPDATA%\\ADMX`；Agent 配置目录仍为 Windows `%LOCALAPPDATA%\\admAgent`、其它平台 `~/.config/admAgent`。模型/资源 base dir 在 Windows 使用用户 home，在 macOS/Linux 与 app data 目录一致（沿用旧 Tauri `get_base_dir()` 语义）。
+
+## 旧版 Tauri 前端与 IPC 基线
 ---
 
 ## 架构

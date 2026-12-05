@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+!desktop-go/frontend/dist/
+!desktop-go/frontend/dist/.gitkeep
 *.local
 
 # Editor directories and files
@@ -21,6 +23,7 @@ dist-ssr
 *.ntvs*
 *.njsproj
 *.sln
+desktop-go/build/
 *.sw?
 
 src-tauri/llamacpp/*
@@ -54,3 +57,9 @@ docker/*/models/*
 docker/*/sources/*
 !docker/*/sources/.gitkeep
 pi
+
+# 本地会话/构建临时产物与生成的单文件二进制，不入库
+/Temp/
+.knowstack/
+/build.exe
+desktop-go/*.exe
