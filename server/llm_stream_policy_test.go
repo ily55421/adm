@@ -215,6 +215,9 @@ func TestLLMPolicyEnvironmentDefaultsAndValidation(t *testing.T) {
 	if transport.ResponseHeaderTimeout != 30*time.Second {
 		t.Fatalf("响应头默认超时错误: %s", transport.ResponseHeaderTimeout)
 	}
+	if !transport.ForceAttemptHTTP2 || transport.MaxIdleConnsPerHost != 4 || transport.MaxConnsPerHost != 4 {
+		t.Fatalf("HTTP/2 或连接池配置未生效: force_http2=%v idle_per_host=%d max_per_host=%d", transport.ForceAttemptHTTP2, transport.MaxIdleConnsPerHost, transport.MaxConnsPerHost)
+	}
 	client.hc.CloseIdleConnections()
 
 	for _, value := range []string{"-1", "NaN", "86400001", "credential-like-invalid-value"} {

@@ -31,6 +31,59 @@ function tickMessageDelta(msgId) {
 var curDeltaLogged = true;
 var lastLspEventLogTs = 0;
 
+// ===== SSE → Store → DOM 首屏时序 =====
+// 只保留有界的时间戳和消息 ID，不记录正文或参数；用于区分模型等待、Store 处理和渲染调度。
+var ssePerf = window.__adm_ssePerf || (window.__adm_ssePerf = { last: null, history: [], pending: new Map() });
+window.__adm_ssePerf = ssePerf;
+function trackSSEFirstPaint(messageId, receivedAt, storeAppliedAt) {
+  if (!messageId || ssePerf.pending.has(messageId)) return;
+  if (ssePerf.pending.size >= 32) {
+    var oldest = ssePerf.pending.keys().next().value;
+    var stale = ssePerf.pending.get(oldest);
+    if (stale) { if (stale.observer) stale.observer.disconnect(); if (stale.timer) clearTimeout(stale.timer); }
+    ssePerf.pending.delete(oldest);
+  }
+  var entry = {
+    messageId: messageId,
+    receivedAt: receivedAt,
+    storeAppliedAt: storeAppliedAt,
+    storeMs: storeAppliedAt - receivedAt,
+    domAt: null,
+    renderDelayMs: null,
+    sseToDomMs: null,
+    timeout: false,
+  };
+  var finished = false;
+  var hasPaint = function() {
+    var area = document.getElementById("agent-msg-area");
+    var node = area && area.querySelector('[data-msgid="' + String(messageId).replace(/"/g, '\\"') + '"]');
+    return !!node && (!!node.textContent.trim() || !!node.querySelector(".agent-answer-skeleton"));
+  };
+  var finish = function(timeout) {
+    if (finished || (!timeout && !hasPaint())) return;
+    finished = true;
+    if (entry.observer) entry.observer.disconnect();
+    if (entry.timer) clearTimeout(entry.timer);
+    if (!timeout) {
+      entry.domAt = performance.now();
+      entry.renderDelayMs = entry.domAt - storeAppliedAt;
+      entry.sseToDomMs = entry.domAt - receivedAt;
+    } else {
+      entry.timeout = true;
+    }
+    ssePerf.pending.delete(messageId);
+    ssePerf.last = entry;
+    ssePerf.history.push(entry);
+    if (ssePerf.history.length > 20) ssePerf.history.shift();
+    if (!entry.timeout) log.debug("SSE_PERF", "first_paint message=" + String(messageId).slice(0, 8) + " store_ms=" + entry.storeMs.toFixed(1) + " render_ms=" + entry.renderDelayMs.toFixed(1) + " sse_to_dom_ms=" + entry.sseToDomMs.toFixed(1));
+  };
+  entry.observer = new MutationObserver(function() { finish(false); });
+  var area = document.getElementById("agent-msg-area");
+  if (area) entry.observer.observe(area, { childList: true, subtree: true, characterData: true });
+  entry.timer = setTimeout(function() { finish(true); }, 5000);
+  ssePerf.pending.set(messageId, entry);
+}
+
 // ===== run_complete 丢失兜底 =====
 // 正常运行结束时服务端依序推送 agent_finished → run_complete；若 run_complete 在
 // 转发/投递链路上丢失（日志曾见 "< run_complete" 有、前端 "event: run_complete" 无），
@@ -174,6 +227,7 @@ export function cancelScheduledLoadTools() {
 }
 
 function onSSEEventReceived(event) {
+  var receivedAt = performance.now();
   var payload = event.payload;
   var eventWsId = payload && payload.workspace_id;
   // 不允许把无归属事件写进 undefined 工作区或误投到当前会话。
@@ -205,6 +259,14 @@ function onSSEEventReceived(event) {
   var prevCurrentConvId = S.currentConvId;
   var prevRuns = (S.runs || []).slice();
   var storeRes = store.handleSSEEvent(eventWsId, payload);
+  var storeAppliedAt = performance.now();
+  if (evType0 === "message") {
+    var timedMessage = ((rawData0.payload || {}).payload || rawData0.payload || {});
+    if (timedMessage && timedMessage.role === "assistant" && timedMessage.id &&
+        (!timedMessage.session_id || timedMessage.session_id === S.currentConvId)) {
+      trackSSEFirstPaint(timedMessage.id, receivedAt, storeAppliedAt);
+    }
+  }
 
   // 后台 workspace 运行出错时通知用户（active workspace 的错误由下方 handleSSEEvent 处理）
   if (eventWsId !== S.activeWsId) {

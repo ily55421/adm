@@ -21,23 +21,36 @@ function toolStatusSuffix(finished, failed, retryable) {
   return failed ? _t(" (失败)") : _t(" (已完成)");
 }
 
-// ===== 渲染调度（rAF 合并）=====
+// ===== 渲染调度（rAF 合并 + 后台兜底）=====
 // SSE 流式 message updated 每个 delta 都会到达；逐个同步渲染时单帧内可能渲染多次。
 // 用脏标记 + requestAnimationFrame 把一帧内的多次请求合并为最多一次渲染；
-// 离散事件（切会话、发送、run_complete 收尾等）仍同步直调 renderMessages。
+// WebView2 在后台/遮挡时可能节流 rAF，关键首屏用短定时器兜底，避免多秒空白。
 var _msgRenderScheduled = false;
+var _msgRenderFallback = 0;
+var _msgRenderGeneration = 0;
+var RENDER_FALLBACK_MS = 120;
+var skeletonTicker = 0;
 export function scheduleRenderMessages() {
   if (_msgRenderScheduled) return;
   _msgRenderScheduled = true;
-  requestAnimationFrame(function() {
+  var generation = ++_msgRenderGeneration;
+  var run = function() {
+    if (!_msgRenderScheduled || generation !== _msgRenderGeneration) return;
     _msgRenderScheduled = false;
-    // rAF 回调不在 SSE 处理器 try/catch 内，异常需在此兜底上报（保持与同步渲染一致的错误可见性）
+    if (_msgRenderFallback) { clearTimeout(_msgRenderFallback); _msgRenderFallback = 0; }
     try {
       renderMessages();
     } catch (e) {
       reportError(e, { prefix: _t("消息渲染失败: ") });
     }
-  });
+  };
+  _msgRenderFallback = setTimeout(run, RENDER_FALLBACK_MS);
+  requestAnimationFrame(run);
+}
+export function cancelScheduledRenderMessages() {
+  _msgRenderScheduled = false;
+  _msgRenderGeneration++;
+  if (_msgRenderFallback) { clearTimeout(_msgRenderFallback); _msgRenderFallback = 0; }
 }
 
 // ===== 拖拽选择保护 =====
@@ -77,6 +90,8 @@ export function endSelectGuard() {
 }
 // 视图卸载时复位（不补渲染：目标 DOM 即将销毁；同时避免守卫状态残留到下次挂载）
 export function resetSelectGuard() {
+  cancelScheduledRenderMessages();
+  if (skeletonTicker) { clearInterval(skeletonTicker); skeletonTicker = 0; }
   selectGuardActive = false;
   selectGuardPending = false;
   if (selectGuardTimer) { clearTimeout(selectGuardTimer); selectGuardTimer = 0; }
@@ -353,6 +368,7 @@ export function renderMessages() {
   document.dispatchEvent(new CustomEvent("agent-messages-changed"));
   // 底部状态栏的工具调用/交互轮次统计：消息列表是唯一数据源，渲染后顺手刷新
   updateSessionStats();
+  syncSkeletonTimers();
   logRenderPerf(perfT0, S.messages.length);
 }
 
@@ -580,7 +596,7 @@ function buildRoundNode(round) {
     var recordRow = document.createElement("div");
     recordRow.className = "msg-round-record";
     [
-      ["ttft", "TTFT"], ["speed", "生成速度"], ["tokens", "Token（文本估算）"], ["cache", "缓存命中"],
+      ["ttft", _t("推理→正文")], ["speed", _t("生成速度")], ["tokens", _t("Token（文本估算）")], ["cache", _t("缓存命中")],
       ["start", "发起"], ["end", "结束（记录）"], ["duration", "耗时"], ["tools", "工具调用"], ["requests", "模型交互"],
     ].forEach(function(entry) {
       var item = document.createElement("div");
@@ -803,17 +819,24 @@ function updatePinnedMetrics(metrics) {
 function updateMetricDisplay(container, recorded, running, queued) {
   var metrics = recorded || collectRoundMetrics([], false);
   var tokenLabel = !recorded ? _t("Token") : metrics.actualTokens == null ? _t("Token（文本估算）") : metrics.usageComplete ? _t("Token（实际）") : _t("Token（已返回）");
+  var reasoningMs = metrics.firstReasoningMs;
+  var ttftValue = formatRoundTTFT(reasoningMs);
+  if (metrics.firstTextMs != null) {
+    ttftValue = reasoningMs != null ? ttftValue + "→" + formatRoundTTFT(metrics.firstTextMs) : "—→" + formatRoundTTFT(metrics.firstTextMs);
+  } else if (reasoningMs == null) {
+    ttftValue = formatRoundTTFT(metrics.ttftMs);
+  }
   var values = {
     start: formatRoundTime(metrics.startedAt),
     end: running ? (queued ? _t("排队中") : _t("进行中")) : formatRoundTime(metrics.endedAt),
     duration: formatRoundDuration(metrics.durationMs),
-    ttft: formatRoundTTFT(metrics.ttftMs),
+    ttft: ttftValue,
     speed: metrics.tokensPerSecond == null ? "—" : metrics.tokensPerSecond.toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + " tok/s",
     tokens: !recorded ? "—" : (metrics.actualTokens == null ? "~" : "") + formatTokens(metrics.actualTokens == null ? metrics.tokens : metrics.actualTokens),
     cache: metrics.cacheHitRate == null ? "—" : (metrics.cacheHitRate * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + "%",
     tools: String(metrics.tools), requests: String(metrics.requests),
   };
-  var labels = { ttft: "TTFT", speed: _t("生成速度"), tokens: tokenLabel, cache: _t("缓存命中") };
+  var labels = { ttft: _t("推理→正文"), speed: _t("生成速度"), tokens: tokenLabel, cache: _t("缓存命中") };
   container.querySelectorAll("[data-metric]").forEach(function(item) {
     var metric = item.getAttribute("data-metric");
     var valueEl = item.querySelector(".msg-round-metric-value");
@@ -827,7 +850,7 @@ function updateMetricDisplay(container, recorded, running, queued) {
         ? _t("接口未返回本轮实际用量；这里只估算保存的正文、推理及工具文本，不代表实际计费用量。")
         : _t("已返回调用的实际输入 / 输出 Token：") + metrics.promptTokens.toLocaleString("zh-CN") + " / " + metrics.completionTokens.toLocaleString("zh-CN") + "；" + metrics.usageRequests + "/" + metrics.requests + _t(" 次模型调用。包含各次请求重复发送的上下文，不含标题等辅助请求。"));
     } else if (metric === "ttft") {
-      hint = _t("本轮首次主模型请求开始到首个正文、思考或工具参数增量的时间；不含排队与工具执行。没有历史实测数据时显示 —。");
+      hint = _t("本轮首次主模型请求开始到首个推理增量，以及首个正文增量的时间；不含前置请求准备、排队与工具执行。没有历史实测数据时显示 —。");
     } else if (metric === "speed") {
       hint = _t("本轮实际输出 Token ÷ 各次请求从首个可见增量到流结束的总时长；不含首字等待与工具执行。任一调用用量或耗时缺失时显示 —。");
     } else if (metric === "cache") {
@@ -983,6 +1006,44 @@ function providerDisplayName(key) {
 }
 
 // 构建完整消息节点
+function isActiveAssistantMessage(msg) {
+  if (!msg || msg.role !== "assistant") return false;
+  if (msg.session_id && S.activeRun) return msg.session_id === S.activeRun.sessionId;
+  return !msg.session_id && !!S.activeRun;
+}
+function buildAssistantSkeleton() {
+  var skeleton = document.createElement("div");
+  skeleton.className = "msg-text agent-answer-content agent-answer-skeleton";
+  skeleton.setAttribute("role", "status");
+  skeleton.setAttribute("aria-live", "polite");
+  /** @type {any} */ (skeleton)._admStartedAt = performance.now();
+  var dot = document.createElement("span");
+  dot.className = "agent-skeleton-dot";
+  dot.setAttribute("aria-hidden", "true");
+  var text = document.createElement("span");
+  text.className = "agent-skeleton-text";
+  text.textContent = _t("正在推理/执行工具");
+  skeleton.append(dot, text);
+  return skeleton;
+}
+function updateSkeletonTimes() {
+  document.querySelectorAll(".agent-answer-skeleton").forEach(function(skeleton) {
+    var ref = /** @type {any} */ (skeleton);
+    if (!ref._admStartedAt) ref._admStartedAt = performance.now();
+    var elapsed = (performance.now() - ref._admStartedAt) / 1000;
+    var text = skeleton.querySelector(".agent-skeleton-text");
+    if (text) text.textContent = _t("正在推理/执行工具") + " · " + elapsed.toFixed(1) + "s";
+  });
+}
+function syncSkeletonTimers() {
+  var skeletons = document.querySelectorAll(".agent-answer-skeleton");
+  if (skeletons.length === 0) {
+    if (skeletonTicker) { clearInterval(skeletonTicker); skeletonTicker = 0; }
+    return;
+  }
+  updateSkeletonTimes();
+  if (!skeletonTicker) skeletonTicker = setInterval(updateSkeletonTimes, 500);
+}
 function buildMessageNode(msg, key, callResultMap, allowDecision, decisionCardKey) {
   var role = msg.role || "assistant";
   // 决策结果轮：decisionCardKey 为本轮唯一允许展示的卡片消息 key
@@ -1002,7 +1063,7 @@ function buildMessageNode(msg, key, callResultMap, allowDecision, decisionCardKe
       renderTextBody(div, msg.content, role, allowDecision);
     }
   } else if (msg.parts && Array.isArray(msg.parts) && msg.parts.length > 0) {
-    renderMessageParts(div, msg.parts, role, key, div, callResultMap, allowDecision, decisionCardKey);
+    renderMessageParts(div, msg.parts, role, key, div, callResultMap, allowDecision, decisionCardKey, isActiveAssistantMessage(msg));
   } else if (msg.content) {
     // 兼容旧格式
     if (decisionHide) {
@@ -1012,11 +1073,14 @@ function buildMessageNode(msg, key, callResultMap, allowDecision, decisionCardKe
       renderTextBody(div, msg.content, role, allowDecision);
     }
   } else {
-    return null; // 无内容则跳过
+    // 空 assistant 消息由下方骨架逻辑处理；历史空消息仍不渲染。
   }
 
-  // 所有 part 均不可渲染（如仅 finish 标记的结束消息）→ 不渲染空消息节点
-  if (div.childNodes.length === 0) return null;
+  // 所有 part 均不可渲染（如仅 finish 标记的结束消息）→ 运行中的 assistant 先显示稳定骨架。
+  if (div.childNodes.length === 0) {
+    if (isActiveAssistantMessage(msg)) div.appendChild(buildAssistantSkeleton());
+    else return null;
+  }
 
   // 折叠插入的消息：本地临时气泡在真正插入当前轮之前标注「插入中」，便于用户确认已发出
   if (msg._fold) {
@@ -1229,12 +1293,13 @@ function updateMessageNode(el, msg, callResultMap, allowDecision, decisionCardKe
 
 // 渲染 ContentPart 数组（msgKey 用于给折叠块生成稳定 data-key，重渲染时恢复展开状态；
 // msgEl 用于 reasoning 部分在 msg 级别持久化用户手动折叠状态，跨重建保留）
-function renderMessageParts(container, parts, role, msgKey, msgEl, callResultMap, allowDecision, decisionCardKey) {
+function renderMessageParts(container, parts, role, msgKey, msgEl, callResultMap, allowDecision, decisionCardKey, streaming) {
   var hiddenCallIds = unavailableToolCallIds(parts);
   var decisionHide = !!decisionCardKey && role !== "user";
   // 同一消息里出现多个结果块时也只渲染最后一个（整轮仅一张卡片）
   var cardPartIdx = decisionHide && decisionCardKey === msgKey ? lastDecisionResultPartIdx(parts) : -1;
-  var thinkingOpen = msgThinkingOpen(parts);
+  var hasReasoning = parts.some(function(part) { return part && part.type === "reasoning"; });
+  var thinkingOpen = hasReasoning;
   var map = callResultMap || {};
   parts.forEach(function(part, partIdx) {
     if (!isPartRenderable(part, role, hiddenCallIds)) return;

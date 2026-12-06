@@ -6,21 +6,41 @@ import (
 	"time"
 )
 
-const streamUpdateInterval = 60 * time.Millisecond
+const (
+	streamUpdateInterval    = 30 * time.Millisecond
+	minStreamUpdateInterval = 16 * time.Millisecond
+	maxStreamUpdateInterval = 250 * time.Millisecond
+)
+
+func streamUpdateIntervalFromEnv() time.Duration {
+	ms := readLLMEnvIntWithDefault("ADMX_STREAM_UPDATE_INTERVAL_MS", int64(maxStreamUpdateInterval/time.Millisecond), int64(streamUpdateInterval/time.Millisecond))
+	if ms < int64(minStreamUpdateInterval/time.Millisecond) {
+		ms = int64(minStreamUpdateInterval / time.Millisecond)
+	}
+	return time.Duration(ms) * time.Millisecond
+}
 
 // streamUpdates 合并一个 step 的消息更新；首片立即发布，后续保留最新快照。
 // Update 由流回调串行调用并冻结可变值；只在冲刷时编码累计消息。
 type streamUpdates struct {
-	mu      sync.Mutex
-	broker  *Broker
-	pending *Message
-	timer   *time.Timer
-	last    time.Time
-	closed  bool
+	mu       sync.Mutex
+	broker   *Broker
+	interval time.Duration
+	pending  *Message
+	timer    *time.Timer
+	last     time.Time
+	closed   bool
 }
 
 func newStreamUpdates(broker *Broker) *streamUpdates {
-	return &streamUpdates{broker: broker}
+	return newStreamUpdatesWithInterval(broker, streamUpdateIntervalFromEnv())
+}
+
+func newStreamUpdatesWithInterval(broker *Broker, interval time.Duration) *streamUpdates {
+	if interval <= 0 {
+		interval = streamUpdateInterval
+	}
+	return &streamUpdates{broker: broker, interval: interval}
 }
 
 func (u *streamUpdates) Update(msg Message) {
@@ -44,7 +64,7 @@ func (u *streamUpdates) Update(msg Message) {
 	if u.timer != nil {
 		return
 	}
-	wait := time.Until(u.last.Add(streamUpdateInterval))
+	wait := time.Until(u.last.Add(u.interval))
 	if u.last.IsZero() || wait <= 0 {
 		u.flushLocked()
 		return

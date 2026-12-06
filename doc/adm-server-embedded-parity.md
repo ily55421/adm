@@ -12,7 +12,7 @@
 > `differences=0 order-only=4 whitelisted=2`；工具目录、系统提示词与关键 Agent 运行时契约已重新取证。
 > 详见 [`adm-server-0.4.9-parity.md`](adm-server-0.4.9-parity.md)。下文保留 0.4.7 阶段历史，不代表 0.4.9 的完整内部等价性。
 
-> **桌面实时显示更新（2026-12-05）**：当前 `server/` 的流式消息采用首片立即广播、约 60ms 尾随合并与不可变 SSE 快照；工具参数未结束时即可显示。该时间行为属于本版桌面体验修复，不沿用下文历史对拍的时序结论；实现与回归见 [source-agent-server.md](source-agent-server.md#流式消息即时发布)。
+> **桌面实时显示更新（2026-12-05）**：当前 `server/` 的流式消息采用首片立即广播、默认 30ms（可通过 `ADMX_STREAM_UPDATE_INTERVAL_MS` 调整为 16–250ms）尾随合并与不可变 SSE 快照；工具参数未结束时即可显示。该时间行为属于本版桌面体验修复，不沿用下文历史对拍的时序结论；实现与回归见 [source-agent-server.md](source-agent-server.md#流式消息即时发布)。
 
 > **正常回答结束判定修正（2026-12-05）**：当前 `server/` 已移除「本轮未调用工具就追加 user nudge 并重试」的通用条件，正常问答与纯推理回答直接结束。下文的无工具 nudge 仅是原版历史取证，不再是 ADMX 的目标行为；实现与回归见 [source-agent-server.md](source-agent-server.md#正常回答的结束判定)。
 

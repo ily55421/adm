@@ -213,6 +213,13 @@ func TestAgentRuntimeContractWithoutForcedTools(t *testing.T) {
 		t.Fatalf("create session: %d %s", status, data)
 	}
 	sid := mustID(t, string(data))
+	archived, err := ws.store.CreateMessage(sid, "user", []Part{{Type: "text", Data: map[string]any{"text": "archived runtime contract"}}}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.store.db.Exec(`UPDATE messages SET is_compressed = 1 WHERE id = ?`, archived.ID); err != nil {
+		t.Fatal(err)
+	}
 	if status, _ := doJSON(t, hc, base, "POST", wsPath+"/agent/init", struct{}{}); status != http.StatusOK {
 		t.Fatalf("agent init: %d", status)
 	}

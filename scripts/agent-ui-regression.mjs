@@ -121,7 +121,7 @@ const message = (id,text,role='assistant') => ({id,session_id:sid,role,created_a
 const emit = (msg,inner='updated',workspace=wsID) => listeners.get('agent-sse-event')({payload:{workspace_id:workspace,data:{type:'message',payload:{type:inner,payload:msg}}}});
 const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const until = async (predicate,timeout=1800) => { const start=performance.now();while(!predicate()&&performance.now()-start<timeout)await wait(20);return !!predicate(); };
-const sampleMetrics = { ttft_ms:1300, generation_ms:1000, prompt_tokens:1200000, completion_tokens:186, cached_prompt_tokens:1140000 };
+const sampleMetrics = { ttft_ms:1300, pre_request_ms:40, first_reasoning_ms:1300, first_tool_ms:-1, first_text_ms:1800, generation_ms:1000, prompt_tokens:1200000, completion_tokens:186, cached_prompt_tokens:1140000 };
 function recordedMessages() {
   const reply=message('recorded-reply','这轮的性能与用量已随对话保存，重新打开后仍可查看。');
   reply.parts.push({type:'finish',data:{reason:'stop',model_metrics:sampleMetrics}});
@@ -186,17 +186,21 @@ window.runAgentRegressions = async () => {
     store.setMessages(wsID,recordedMessages());render.renderMessages();
     const value = key => document.querySelector('.msg-round-stats [data-metric="'+key+'"] .msg-round-metric-value').textContent;
     const pinned = key => by('agent-performance-metrics').querySelector('[data-metric="'+key+'"] .msg-round-metric-value').textContent;
-    check('记录 TTFT、实际 Token、速度与缓存率',value('ttft')==='1.3s'&&value('speed')==='186 tok/s'&&value('tokens')==='1.2M'&&value('cache')==='95%');
+    check('记录首推理、首正文、实际 Token、速度与缓存率',value('ttft')==='1.3s→1.8s'&&value('speed')==='186 tok/s'&&value('tokens')==='1.2M'&&value('cache')==='95%');
     check('固定底栏与轮级记录数值一致',['ttft','speed','tokens','cache'].every(key=>pinned(key)===value(key)));
     document.querySelector('.msg-round-header').click();
     check('折叠对话仍可见性能记录',getComputedStyle(document.querySelector('.msg-round-stats')).display!=='none'&&value('cache')==='95%');
     check('折叠轮次不隐藏固定底栏',by('agent-performance-metrics').getBoundingClientRect().height>0&&pinned('cache')==='95%');
     store.setMessages(wsID,JSON.parse(JSON.stringify(recordedMessages())));render.renderMessages();
-    check('历史消息重新载入后保留性能记录',value('ttft')==='1.3s'&&value('tokens')==='1.2M'&&value('cache')==='95%');
-    check('历史重新载入后恢复固定底栏',pinned('ttft')==='1.3s'&&pinned('tokens')==='1.2M'&&pinned('cache')==='95%');
-    const live = message('metric-live','实时首段');live.parts[0].data.model_metrics={ttft_ms:47};
+    check('历史消息重新载入后保留性能记录',value('ttft')==='1.3s→1.8s'&&value('tokens')==='1.2M'&&value('cache')==='95%');
+    check('历史重新载入后恢复固定底栏',pinned('ttft')==='1.3s→1.8s'&&pinned('tokens')==='1.2M'&&pinned('cache')==='95%');
+    const live = message('metric-live','实时首段');live.parts[0].data.model_metrics={ttft_ms:47,first_reasoning_ms:47,first_text_ms:null};
     store.setMessages(wsID,[message('live-user','实时TTFT','user'),live]);render.renderMessages();
-    check('首段立即展示TTFT，未返回用量保持缺省',value('ttft')==='47ms'&&value('speed')==='—'&&value('cache')==='—');
+    check('首段立即展示首推理，未返回正文时显示缺省',value('ttft')==='47ms'&&value('speed')==='—'&&value('cache')==='—');
+    const textOnlyLive = {...live,parts:[{...live.parts[0],data:{...live.parts[0].data,model_metrics:{ttft_ms:47,first_reasoning_ms:-1,first_text_ms:47}}}]};
+    store.setMessages(wsID,[message('live-user','实时TTFT','user'),textOnlyLive]);render.renderMessages();
+    check('无推理模型不重复首正文时间',value('ttft')==='—→47ms');
+    store.setMessages(wsID,[message('live-user','实时TTFT','user'),live]);render.renderMessages();
     check('新轮实时指标同步到底栏，不沿用上一轮',pinned('ttft')==='47ms'&&pinned('speed')==='—'&&pinned('cache')==='—'&&pinned('tokens')!=='1.2M');
     store.cancelRun(wsID);
     store.setMessages(wsID,[...recordedMessages(),message('latest-user','下一轮','user'),message('latest-reply','没有实测数据的历史回复')]);render.renderMessages();
@@ -213,7 +217,38 @@ window.runAgentRegressions = async () => {
     store.setSession(wsID,{currentConvId:'empty-session',currentConv:{id:'empty-session',title:'空会话'}});store.setMessages(wsID,[]);render.renderMessages();
     check('切换空会话后固定栏清空四项',['ttft','speed','tokens','cache'].every(key=>pinned(key)==='—'));
     store.setSession(wsID,{currentConvId:sid,currentConv:{id:sid,title:'会话工作台'}});store.setMessages(wsID,recordedMessages());render.renderMessages();
-    check('切回会话恢复其固定栏，数值不串会话',pinned('ttft')==='1.3s'&&pinned('speed')==='186 tok/s'&&pinned('cache')==='95%');
+    check('切回会话恢复其固定栏，数值不串会话',pinned('ttft')==='1.3s→1.8s'&&pinned('speed')==='186 tok/s'&&pinned('cache')==='95%');
+
+    store.startRun(wsID,sid,'skeleton-run');
+    store.setMessages(wsID,[message('skeleton-user','触发稳定骨架','user')]);render.renderMessages();
+    emit({...message('skeleton-assistant',''),parts:[]},'created');
+    await until(()=>document.querySelector('[data-msgid="skeleton-assistant"] .agent-answer-skeleton'));
+    check('assistant created 立即显示稳定卡片骨架',!!document.querySelector('[data-msgid="skeleton-assistant"] .agent-answer-skeleton'));
+    check('骨架显示推理或工具执行状态',by('agent-msg-area').textContent.includes('正在推理/执行工具'));
+    await until(()=>window.__adm_ssePerf && window.__adm_ssePerf.last && window.__adm_ssePerf.last.messageId==='skeleton-assistant');
+    check('SSE 到 DOM 首屏时序可观测',!!(window.__adm_ssePerf && window.__adm_ssePerf.last && Number.isFinite(window.__adm_ssePerf.last.sseToDomMs) && window.__adm_ssePerf.last.sseToDomMs>=0));
+    const reasoningMessage = {...message('skeleton-assistant',''),parts:[{type:'reasoning',data:{thinking:'推理内容持续可见'}}]};
+    emit(reasoningMessage);
+    await until(()=>document.querySelector('[data-msgid="skeleton-assistant"] .msg-reasoning'));
+    check('首推理到达后替换骨架并保持展开',!!document.querySelector('[data-msgid="skeleton-assistant"] .msg-reasoning[open]')&&by('agent-msg-area').textContent.includes('推理内容持续可见'));
+    emit({...reasoningMessage,parts:[{type:'reasoning',data:{thinking:'推理内容持续可见'}},{type:'text',data:{text:'骨架后的正文'}}]});
+    await until(()=>by('agent-msg-area').textContent.includes('骨架后的正文'));
+    check('正文到达后推理过程仍保持展开',!!document.querySelector('[data-msgid="skeleton-assistant"] .msg-reasoning[open]')&&by('agent-msg-area').textContent.includes('推理内容持续可见'));
+    check('正文到达后替换骨架',!document.querySelector('[data-msgid="skeleton-assistant"] .agent-answer-skeleton')&&by('agent-msg-area').textContent.includes('骨架后的正文'));
+    store.cancelRun(wsID);render.renderMessages();
+    check('完成态结构重建后推理过程仍默认展开',!!document.querySelector('[data-msgid="skeleton-assistant"] .msg-reasoning[open]')&&by('agent-msg-area').textContent.includes('推理内容持续可见'));
+
+    await wait(180);
+    store.startRun(wsID,sid,'raf-run');
+    store.setMessages(wsID,[message('raf-user','rAF 兜底','user'),message('raf-assistant','旧正文')]);render.renderMessages();
+    render.cancelScheduledRenderMessages();
+    window.requestAnimationFrame = () => 0;
+    emit(message('raf-assistant','RAF_FALLBACK_OK'));
+    await wait(260);
+    check('rAF 被后台节流时定时器兜底首屏',by('agent-msg-area').textContent.includes('RAF_FALLBACK_OK'));
+    window.requestAnimationFrame = realRAF;
+    render.cancelScheduledRenderMessages();
+    render.renderMessages();
   } finally { store.setSession(wsID,{currentConvId:sid,currentConv:{id:sid,title:'会话工作台'}});S.manualScrollMode=false;render.endSelectGuard();seed(); }
   console.table(results);
   window.agentRegressionResults=results;

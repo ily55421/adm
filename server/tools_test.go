@@ -254,6 +254,67 @@ func TestLSPToolsWithoutClient(t *testing.T) {
 	_ = time.Second
 }
 
+func TestMinimalToolSetConfiguration(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "admAgent.json")
+	cs := &ConfigStore{globalPath: configPath}
+	if got := prefixBudgetTokensFor(cs); got != prefixBudgetTokens {
+		t.Fatalf("default prefix budget = %d", got)
+	}
+	if got := toolsMinimalMode(cs); got != "off" {
+		t.Fatalf("default tools_minimal = %q", got)
+	}
+	if err := cs.Set(0, "options.tools_minimal", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	if !useMinimalToolSet(cs, ModelInfo{ContextWindow: 32 * 1024}) {
+		t.Fatal("auto mode should enable minimal tools for small windows")
+	}
+	if useMinimalToolSet(cs, ModelInfo{ContextWindow: 128 * 1024}) {
+		t.Fatal("auto mode should keep full tools for large windows")
+	}
+	if err := cs.Set(0, "options.tools_minimal", "minimal"); err != nil {
+		t.Fatal(err)
+	}
+	if !useMinimalToolSet(cs, ModelInfo{ContextWindow: 1024 * 1024}) {
+		t.Fatal("explicit minimal mode should force minimal tools")
+	}
+	if err := cs.Set(0, "options.tools_minimal", false); err != nil {
+		t.Fatal(err)
+	}
+	if useMinimalToolSet(cs, ModelInfo{ContextWindow: 32 * 1024}) {
+		t.Fatal("false should restore full tools")
+	}
+	for _, tc := range []struct {
+		value any
+		want  int64
+	}{{12000, 12000}, {1, minPrefixBudgetTokens}, {40000, maxPrefixBudgetTokens}} {
+		if err := cs.Set(0, "options.prefix_budget_tokens", tc.value); err != nil {
+			t.Fatal(err)
+		}
+		if got := prefixBudgetTokensFor(cs); got != tc.want {
+			t.Fatalf("prefix budget for %v = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestFilterMinimalToolDefsPreservesOrderAndRecall(t *testing.T) {
+	full := buildToolDefs("fake-model", false)
+	full = append(full, bindCatalogue((&workspace{}).recallToolDef(), "fake-model"))
+	minimal := filterMinimalToolDefs(full)
+	want := []string{"bash", "edit", "glob", "grep", "ls", "multiedit", "todos", "view", "write", "recall"}
+	got := make([]string, 0, len(minimal))
+	for _, def := range minimal {
+		got = append(got, def.Name)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("minimal tools = %v, want %v", got, want)
+	}
+	if toolSchemaTokens(minimal) >= toolSchemaTokens(full) {
+		t.Fatal("minimal tool schema should reduce fixed prefix tokens")
+	}
+	t.Logf("tool schema tokens: full=%d minimal=%d", toolSchemaTokens(full), toolSchemaTokens(minimal))
+}
+
 // TestPrefixBudget 校验固定前缀（系统提示词 + 26 个工具 schema）在预算内，
 // 并输出实测值以便后续调参。
 func TestPrefixBudget(t *testing.T) {
@@ -376,6 +437,87 @@ func TestAgentTurnSendsFullToolset(t *testing.T) {
 		if string(wantParams) != string(gotParams) {
 			t.Errorf("%s 参数 schema 与目录不一致", name)
 		}
+	}
+}
+
+func TestAgentTurnSendsMinimalToolset(t *testing.T) {
+	var mu sync.Mutex
+	var captured []string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if captured == nil {
+			for _, tool := range body.Tools {
+				captured = append(captured, tool.Function.Name)
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer llm.Close()
+
+	s, workdir, hc, base, closeFn := newTestServer(t)
+	_ = s
+	defer closeFn()
+	patchProviderBaseURL(t, llm.URL)
+	wsPath := newMCPTestWorkspace(t, hc, base, workdir)
+	status, data := doJSON(t, hc, base, "POST", wsPath+"/config/set", map[string]any{
+		"scope": 1, "key": "options.tools_minimal", "value": "minimal",
+	})
+	if status != 200 {
+		t.Fatalf("设置 tools_minimal: %d %s", status, data)
+	}
+	ws := firstWorkspace(t, s)
+	if got := toolsMinimalMode(ws.config); got != "minimal" {
+		t.Fatalf("workspace tools_minimal = %q, want minimal", got)
+	}
+	status, data = doJSON(t, hc, base, "POST", wsPath+"/sessions", map[string]string{"title": "minimal tools"})
+	if status != 200 {
+		t.Fatalf("建会话: %d %s", status, data)
+	}
+	sid := mustID(t, string(data))
+	_, _ = doJSON(t, hc, base, "POST", wsPath+"/agent/init", nil)
+	status, data = doJSON(t, hc, base, "POST", wsPath+"/agent", map[string]any{"session_id": sid, "prompt": "hello"})
+	if status != 202 {
+		t.Fatalf("发送消息: %d %s", status, data)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		_, raw := doJSON(t, hc, base, "GET", wsPath+"/sessions/"+sid+"/messages", nil)
+		var msgs []Message
+		_ = json.Unmarshal(raw, &msgs)
+		finished := false
+		for _, msg := range msgs {
+			if msg.Role != "assistant" {
+				continue
+			}
+			for _, part := range msg.Parts {
+				if part.Type == "finish" {
+					finished = true
+				}
+			}
+		}
+		if finished || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	mu.Lock()
+	tools := append([]string{}, captured...)
+	mu.Unlock()
+	want := []string{"bash", "edit", "glob", "grep", "ls", "multiedit", "todos", "view", "write", "recall"}
+	if !reflect.DeepEqual(tools, want) {
+		t.Fatalf("minimal request tools = %v, want %v", tools, want)
 	}
 }
 

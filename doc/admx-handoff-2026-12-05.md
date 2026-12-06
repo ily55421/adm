@@ -70,6 +70,34 @@
 - 内嵌 sidecar SHA-256：`3CCD15FE88186E75AC8AD0BBC7BBF3C7E793E3D9C517D71464B8688A0BB7755F`。
 - P2 确切 EXE 再次通过流式正文、完成收尾、SQLite 保存失败提示和原生 WebView2 页面验证；测试进程与 fixture 已停止。
 
+### 首屏延迟修复交付
+
+- 根因：主请求前同步 Rail 3 查询改写约 9s，TTFT 从主请求开始计时，造成“TTFT 3s、答案约 12s 才出现”。前端 2000 消息首屏实测约 36ms，51K Markdown 约 17ms，正常渲染链路不是 9s 等待来源。
+- 修复：无归档跳过 rewrite；有归档最多等待 2.5s 后回退原 prompt；新增 `pre_request_ms` / `first_reasoning_ms` / `first_tool_ms` / `first_text_ms`；assistant created 显示稳定骨架；rAF 增加 120ms 后台兜底；新增 `window.__adm_ssePerf`。
+- 验证：服务端全量/race/vet、宿主/构建器、类型检查、观测脚本测试通过；业务模板 **110/110**。确切 EXE 骨架约 360.5ms，首段正文约 3.423s；无归档 `pre_request_ms` 7–10ms，未发送 rewrite；保存失败与原生浏览器验证通过。
+- 最终 EXE：`desktop-go/build/bin/ADMX-firstpaint-fix-windows-amd64/ADMX.exe`，31,806,464 字节，SHA-256 `73FCB02478EC38F9CACB661FA4DF5BE5D5D7FD68605DA1C8A43D71EEC70B4930`。
+- 最终 ZIP：`desktop-go/build/bin/ADMX-firstpaint-fix-windows-amd64.zip`，13,105,955 字节，SHA-256 `BF81DA63190F09EFBF56414D59982FD679E588E105FD1B12E1BA670E6AFCC4F6`；根目录三文件，解压逐项校验通过。
+- 内嵌 sidecar SHA-256：`AAA572F7D2689C1F272FA9CC035DE7C1E0EFE5AE931CC53CB87991249F9BD074`。
+
+### 推理显示与 TTFT 口径修正交付
+
+- 根因复核：`codely-basic` 真实日志为 `pre_request_ms=40ms`、`first_reasoning_ms=13035ms`、`first_text_ms=13616ms`，13s 是模型首推理延迟；推理 part 已到达前端，但正文出现后默认折叠，骨架也没有 elapsed，造成“推理过程被吃掉”的观感。
+- 修复：assistant 只要有 reasoning part 就默认保持展开，即使已输出正文或已完成；用户手动折叠仍优先。骨架显示实时 elapsed；轮级与固定底栏统一显示「推理→正文」，分别取 `first_reasoning_ms` / `first_text_ms`，旧记录回退 `ttft_ms`。
+- 真实 DeepSeek 隔离实机成功样本：确切 EXE 骨架约 430.5ms 出现，首推理约 5.09s，指标显示 `4.7s→5.6s`；服务端 `pre_request_ms=9ms`、`first_reasoning_ms=4723ms`、`first_text_ms=5558ms`、`stream_outcome=complete`，结束后推理仍可见。后续供应商直连也出现超时，属于外部波动，不改写为前端失败。
+- 最终 EXE：`desktop-go/build/bin/ADMX-reasoning-fix-final-v2-windows-amd64/ADMX.exe`，31,809,024 字节，SHA-256 `8D2A789153B506BE29FF13338DC00313A4BC6E6E5D2094978F22196FC196D538`。
+- 最终 ZIP：`desktop-go/build/bin/ADMX-reasoning-fix-final-v2-windows-amd64.zip`，13,105,579 字节，SHA-256 `8CF5E334FC8C621B3EFC4E260946A0A3D86023185804085316A4867E1751D549`；根目录三文件，解压逐项校验通过。
+- 内嵌 sidecar SHA-256：`AAA572F7D2689C1F272FA9CC035DE7C1E0EFE5AE931CC53CB87991249F9BD074`。
+- 最终包合成实机：骨架 264.3ms、首推理 953.9ms、首正文 3.414s、第二段 4.648s，完成后推理仍可见；运行 sidecar 哈希与构建产物一致。
+- 复验：服务端全量 58.028s、race 89.172s、vet 通过；宿主全量 3.172s、内嵌浏览器集成 6.473s、构建器 1.096s；Vue/业务 JS 类型检查、node 测试通过；业务模板回归 **114/114**（Redesign 37、Performance 4、Plugin 67、Reliability 6）。
+
+### 可行性能优化交付（2026-12-06）
+
+- LLM transport 启用 HTTP/2 与每 host 4 个 idle/active 连接；流式刷新默认 30ms，可用 `ADMX_STREAM_UPDATE_INTERVAL_MS` 调整为 16–250ms。
+- 新增 `options.tools_minimal=off|minimal|auto` 与 `options.prefix_budget_tokens`；默认全量工具不变。minimal 工具 schema 从 6570 降至 4156 tokens，始终保留 recall。
+- 128K/16B SSE 基准：60ms median 约 497.6ms，默认 30ms median 约 266.5ms；16ms 帧数更多但未显示更好吞吐，因此默认 30ms。
+- 优化包：`desktop-go/build/bin/ADMX-perf-opt-windows-amd64/ADMX.exe`，31,813,632 字节，SHA-256 `462652F01771DAA56553D28AE82F3556EE7093AC96D48F8B1F81711A2675DB48`；同名 ZIP 13,108,154 字节，SHA-256 `EF70A0B7006C6EBA004B362CC4DE7BD534D65D449F74A62E23488F4E25A42DCA`。sidecar SHA-256 `08538E3A1CACBCC61E2F4CF016EF9109448BB79387C0FB6C85677EB66D376CA3`。
+- 服务端全量 56.678s、race 70.738s、vet、类型检查、构建器测试通过；确切 EXE 合成实机与真实 codely-basic 端到端复验通过。
+
 ### In Progress
 
 none。实现、采样、构建和验证均已完成；没有待等待的委派、后台测试或运行中的测试实例。

@@ -37,6 +37,33 @@ func streamTestMessage(t *testing.T, env Envelope) Message {
 	return msg
 }
 
+func TestStreamUpdateIntervalEnvironmentAndBounds(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", streamUpdateInterval},
+		{"16", 16 * time.Millisecond},
+		{"30", 30 * time.Millisecond},
+		{"250", 250 * time.Millisecond},
+		{"1", minStreamUpdateInterval},
+		{"251", streamUpdateInterval},
+		{"invalid", streamUpdateInterval},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("ADMX_STREAM_UPDATE_INTERVAL_MS", tc.value)
+			if got := streamUpdateIntervalFromEnv(); got != tc.want {
+				t.Fatalf("interval = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	updates := newStreamUpdatesWithInterval(NewBroker(), 42*time.Millisecond)
+	defer updates.Close()
+	if updates.interval != 42*time.Millisecond {
+		t.Fatalf("explicit interval = %s", updates.interval)
+	}
+}
+
 func TestStreamUpdatesFirstAndTrailingWhilePaused(t *testing.T) {
 	for _, tc := range []struct {
 		partType, field string

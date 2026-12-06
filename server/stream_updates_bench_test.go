@@ -12,7 +12,7 @@ import (
 )
 
 // 每个 op 是一段完整累计输出。输入字符串预先生成，避免把文本拼接成本算入 F4；
-// 首片、60ms 定时冲刷和 Close 尾片都走真实 Broker，保留其冻结/共享编码机制。
+// 首片、可配置定时冲刷和 Close 尾片都走真实 Broker，保留其冻结/共享编码机制。
 func BenchmarkStreamUpdatesLongOutput(b *testing.B) {
 	for _, total := range []int{4 << 10, 32 << 10, 128 << 10} {
 		for _, delta := range []int{1, 16, 1 << 10} {
@@ -22,7 +22,7 @@ func BenchmarkStreamUpdatesLongOutput(b *testing.B) {
 					new  func(*Broker) benchmarkStreamUpdater
 				}{
 					{"MarshalEachUpdate", func(broker *Broker) benchmarkStreamUpdater {
-						return &benchmarkEagerStreamUpdates{broker: broker}
+						return &benchmarkEagerStreamUpdates{broker: broker, interval: 60 * time.Millisecond}
 					}},
 					{"MarshalOnFlush", func(broker *Broker) benchmarkStreamUpdater {
 						return newStreamUpdates(broker)
@@ -58,10 +58,16 @@ func BenchmarkStreamUpdatesLongOutputToSSE(b *testing.B) {
 		new  func(*Broker) benchmarkStreamUpdater
 	}{
 		{"MarshalEachUpdate", func(broker *Broker) benchmarkStreamUpdater {
-			return &benchmarkEagerStreamUpdates{broker: broker}
+			return &benchmarkEagerStreamUpdates{broker: broker, interval: 60 * time.Millisecond}
 		}},
 		{"MarshalOnFlush", func(broker *Broker) benchmarkStreamUpdater {
 			return newStreamUpdates(broker)
+		}},
+		{"MarshalOnFlush16ms", func(broker *Broker) benchmarkStreamUpdater {
+			return newStreamUpdatesWithInterval(broker, 16*time.Millisecond)
+		}},
+		{"MarshalOnFlush60ms", func(broker *Broker) benchmarkStreamUpdater {
+			return newStreamUpdatesWithInterval(broker, 60*time.Millisecond)
 		}},
 	} {
 		b.Run(variant.name, func(b *testing.B) {
@@ -131,12 +137,13 @@ type benchmarkStreamUpdater interface {
 
 // 基线固定为 F4 之前的实现，不随生产优化改变，便于重复比较。
 type benchmarkEagerStreamUpdates struct {
-	mu      sync.Mutex
-	broker  *Broker
-	pending json.RawMessage
-	timer   *time.Timer
-	last    time.Time
-	closed  bool
+	mu       sync.Mutex
+	broker   *Broker
+	interval time.Duration
+	pending  json.RawMessage
+	timer    *time.Timer
+	last     time.Time
+	closed   bool
 }
 
 func (u *benchmarkEagerStreamUpdates) Update(msg Message) {
@@ -153,7 +160,7 @@ func (u *benchmarkEagerStreamUpdates) Update(msg Message) {
 	if u.timer != nil {
 		return
 	}
-	wait := time.Until(u.last.Add(streamUpdateInterval))
+	wait := time.Until(u.last.Add(u.interval))
 	if u.last.IsZero() || wait <= 0 {
 		u.flushLocked()
 		return

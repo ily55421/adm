@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -672,6 +673,28 @@ func (cs *ConfigStore) OptionsString(key string, def string) string {
 	return def
 }
 
+// OptionsInt 读取 options.<key> 的整数值（默认 def）。
+func (cs *ConfigStore) OptionsInt(key string, def int64) int64 {
+	m := cs.Merged()
+	if opts, ok := m["options"].(map[string]any); ok {
+		switch value := opts[key].(type) {
+		case int:
+			return int64(value)
+		case int64:
+			return value
+		case float64:
+			if !math.IsNaN(value) && !math.IsInf(value, 0) && math.Trunc(value) == value {
+				return int64(value)
+			}
+		case json.Number:
+			if parsed, err := value.Int64(); err == nil {
+				return parsed
+			}
+		}
+	}
+	return def
+}
+
 // ResolvedOptions 返回解析后的 options（含默认值与路径解析），
 // 形态与真实 server 的 GET /workspaces[].config.options 一致（live 取证）。
 func (cs *ConfigStore) ResolvedOptions(workdir, dataDir string) map[string]any {
@@ -708,6 +731,12 @@ func (cs *ConfigStore) ResolvedOptions(workdir, dataDir string) map[string]any {
 	}
 	if _, ok := opts["fact_block"]; !ok {
 		opts["fact_block"] = true
+	}
+	if _, ok := opts["tools_minimal"]; !ok {
+		opts["tools_minimal"] = "off"
+	}
+	if _, ok := opts["prefix_budget_tokens"]; !ok {
+		opts["prefix_budget_tokens"] = prefixBudgetTokens
 	}
 	return opts
 }

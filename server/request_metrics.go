@@ -10,6 +10,10 @@ type modelMetricsSnapshot struct {
 	FinishedAtMS       *int64   `json:"finished_at_ms,omitempty"`
 	TTFTMS             *float64 `json:"ttft_ms,omitempty"`
 	GenerationMS       *float64 `json:"generation_ms,omitempty"`
+	PreRequestMS       *float64 `json:"pre_request_ms,omitempty"`
+	FirstReasoningMS   *float64 `json:"first_reasoning_ms,omitempty"`
+	FirstToolMS        *float64 `json:"first_tool_ms,omitempty"`
+	FirstTextMS        *float64 `json:"first_text_ms,omitempty"`
 	PromptTokens       *int64   `json:"prompt_tokens,omitempty"`
 	CompletionTokens   *int64   `json:"completion_tokens,omitempty"`
 	CachedPromptTokens *int64   `json:"cached_prompt_tokens,omitempty"`
@@ -19,6 +23,10 @@ type modelMetricsSnapshot struct {
 type modelRequestMetrics struct {
 	startedAt          time.Time
 	firstTokenAt       time.Time
+	firstReasoningAt   time.Time
+	firstToolAt        time.Time
+	firstTextAt        time.Time
+	preRequestMS       *float64
 	promptTokens       *int64
 	completionTokens   *int64
 	cachedPromptTokens *int64
@@ -33,6 +41,15 @@ func (m *modelRequestMetrics) observe(delta StreamDelta, at time.Time) {
 	// role、finish 和只有 ID 的协议块不算首个可见输出。
 	if m.firstTokenAt.IsZero() && (delta.Content != "" || delta.Reasoning != "" || delta.ToolName != "" || delta.ToolArgs != "") {
 		m.firstTokenAt = at
+	}
+	if m.firstReasoningAt.IsZero() && delta.Reasoning != "" {
+		m.firstReasoningAt = at
+	}
+	if m.firstToolAt.IsZero() && (delta.ToolName != "" || delta.ToolArgs != "") {
+		m.firstToolAt = at
+	}
+	if m.firstTextAt.IsZero() && delta.Content != "" {
+		m.firstTextAt = at
 	}
 	if !delta.HasUsage || delta.PromptTokens < 0 || delta.CompletionTokens < 0 {
 		return
@@ -51,11 +68,19 @@ func (m *modelRequestMetrics) observeStream(observation StreamObservation) {
 	m.stream = &copy
 }
 
+func (m *modelRequestMetrics) setPreRequest(duration time.Duration) {
+	if duration < 0 {
+		return
+	}
+	value := float64(duration) / float64(time.Millisecond)
+	m.preRequestMS = &value
+}
+
 func (m *modelRequestMetrics) snapshot(finishedAt time.Time) modelMetricsSnapshot {
 	out := modelMetricsSnapshot{
 		StartedAtMS: m.startedAt.UnixMilli(), PromptTokens: m.promptTokens,
 		CompletionTokens: m.completionTokens, CachedPromptTokens: m.cachedPromptTokens,
-		StreamObservation: m.stream,
+		StreamObservation: m.stream, PreRequestMS: m.preRequestMS,
 	}
 	if !m.firstTokenAt.IsZero() {
 		firstAt := m.firstTokenAt.UnixMilli()
@@ -63,6 +88,18 @@ func (m *modelRequestMetrics) snapshot(finishedAt time.Time) modelMetricsSnapsho
 		if ttft >= 0 {
 			out.FirstTokenAtMS, out.TTFTMS = &firstAt, &ttft
 		}
+	}
+	if !m.firstReasoningAt.IsZero() {
+		value := m.firstReasoningAt.Sub(m.startedAt).Seconds() * 1000
+		out.FirstReasoningMS = &value
+	}
+	if !m.firstToolAt.IsZero() {
+		value := m.firstToolAt.Sub(m.startedAt).Seconds() * 1000
+		out.FirstToolMS = &value
+	}
+	if !m.firstTextAt.IsZero() {
+		value := m.firstTextAt.Sub(m.startedAt).Seconds() * 1000
+		out.FirstTextMS = &value
 	}
 	if !finishedAt.IsZero() {
 		finished := finishedAt.UnixMilli()

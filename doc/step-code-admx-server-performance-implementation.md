@@ -2,7 +2,34 @@
 
 > 日期：2026-12-05。对应 [v2 调研与设计规格](step-code-admx-server-performance-plan-v2.md)。本记录描述实际源码行为和验证边界；不改写历史取证，不把旧原版差分结果用于证明新增分支等价。
 >
-> 后续变更：主 Agent 流请求统一写有界 `llm.stream.finish` 观测事件，并增加 `active_runs` / `queue_depth` / `admission_wait_ms` 日志与聚合脚本；`src/views/agent/ui.js` 的三个既有 `Element.dataset` 类型诊断已修复。2026-12-05 使用 `deepseek-v4.1-flash-1017` 完成真实采样后，已收紧超时/严格终态/暂态重试默认值并实施 F6 有界并发准入。
+> 后续变更：主 Agent 流请求统一写有界 `llm.stream.finish` 观测事件，并增加 `active_runs` / `queue_depth` / `admission_wait_ms` 日志与聚合脚本；`src/views/agent/ui.js` 的三个既有 `Element.dataset` 类型诊断已修复。2026-12-05 使用 `deepseek-v4.1-flash-1017` 完成真实采样后，已收紧超时/严格终态/暂态重试默认值并实施 F6 有界并发准入。随后针对首屏高延迟完成 recall rewrite 短超时/无归档跳过、分段时序指标、稳定卡片骨架与 rAF 后台兜底。
+
+## 2026-12-05 首屏延迟修复
+
+- 真实日志定位：主请求前同步 Rail 3 查询改写约 9s，TTFT 从主请求开始计时，导致“TTFT 3s、答案约 12s 才出现”。前端 2000 消息首屏实测约 36ms，51K Markdown 约 17ms，排除正常渲染链路造成 9s 等待。
+- `rewriteRecallQuery` 仅在 `Store.HasRecallArchive` 为真时执行，最多等待 2.5s；超时/错误/空结果回退原 prompt，并写 `evt=recall.rewrite.finish`。
+- `model_metrics` 与 `llm.stream.finish` 新增 `pre_request_ms`、`first_reasoning_ms`、`first_tool_ms`、`first_text_ms`；聚合脚本同步输出分位数。
+- 前端 assistant `created` 空消息立即显示稳定卡片骨架；`scheduleRenderMessages` 增加 120ms rAF 后台兜底；`window.__adm_ssePerf` 记录 Store 与 DOM 首屏耗时。
+- 验证：服务端全量通过（53.477s）、race 通过（63.079s）、`go vet` 通过；宿主全量/浏览器 race/构建器测试通过；`pnpm typecheck`、`pnpm exec tsc -p jsconfig.json --noEmit`、node 语法检查和观测脚本测试通过；业务模板回归 **110/110**（Redesign 33、Performance 4、Plugin 67、Reliability 6）。
+- 确切 EXE 隔离实机：稳定骨架约 360.5ms 出现，首段正文约 3.423s、第二段约 4.631s；无归档场景 `pre_request_ms` 为 7–10ms，且未产生 `recall.rewrite.finish`。保存失败提示、运行收尾和原生 WebView2 页面均通过。
+- 最终包：`desktop-go/build/bin/ADMX-firstpaint-fix-windows-amd64/ADMX.exe`，31,806,464 字节，SHA-256 `73FCB02478EC38F9CACB661FA4DF5BE5D5D7FD68605DA1C8A43D71EEC70B4930`；同名 ZIP 13,105,955 字节，SHA-256 `BF81DA63190F09EFBF56414D59982FD679E588E105FD1B12E1BA670E6AFCC4F6`。内嵌 sidecar SHA-256 `AAA572F7D2689C1F272FA9CC035DE7C1E0EFE5AE931CC53CB87991249F9BD074`。
+- 推理显示修正：真实日志中 `pre_request_ms=40ms`、`first_reasoning_ms=13035ms`、`first_text_ms=13616ms`，确认 13s 是模型首推理延迟而非前端等待。assistant 只要有 reasoning part 就默认保持展开，正文出现或 finish 结构重建都不再自动折叠；骨架显示实时 elapsed；性能栏改为「推理→正文」分别展示 `first_reasoning_ms` / `first_text_ms`。
+- 真实 DeepSeek 隔离实机：确切 EXE 骨架约 430.5ms，首推理约 5.09s，服务端 `pre_request_ms=9ms`、`first_reasoning_ms=4723ms`、`first_text_ms=5558ms`、`stream_outcome=complete`，结束后推理仍可见。后续直连超时记录为供应商波动。
+- 修正包：`desktop-go/build/bin/ADMX-reasoning-fix-final-v2-windows-amd64/ADMX.exe`，31,809,024 字节，SHA-256 `8D2A789153B506BE29FF13338DC00313A4BC6E6E5D2094978F22196FC196D538`；同名 ZIP 13,105,579 字节，SHA-256 `8CF5E334FC8C621B3EFC4E260946A0A3D86023185804085316A4867E1751D549`。内嵌 sidecar SHA-256 `AAA572F7D2689C1F272FA9CC035DE7C1E0EFE5AE931CC53CB87991249F9BD074`。
+- 最终包合成实机：骨架 264.3ms、首推理 953.9ms、首正文 3.414s、第二段 4.648s，完成后推理仍可见；运行 sidecar 哈希与构建产物一致。
+- 修正包复验：服务端全量 58.028s、race 89.172s、vet 通过；宿主全量 3.172s、内嵌浏览器集成 6.473s、构建器 1.096s；Vue/业务 JS 类型检查、node 测试通过；业务模板回归 114/114（Redesign 37、Performance 4、Plugin 67、Reliability 6）。
+
+## 2026-12-05 可行性能优化
+
+- LLM transport 显式启用 HTTP/2，设置 `MaxIdleConnsPerHost=4` / `MaxConnsPerHost=4`，保留 90s keep-alive 和压缩；HTTPS 供应商可复用连接，HTTP/1.1 行为不变。
+- 流式更新合并窗口从固定 60ms 改为默认 30ms，并新增 `ADMX_STREAM_UPDATE_INTERVAL_MS`（16–250ms，非法值退回 30ms）。首片立即、尾片 Close 同步冲刷、终态后禁止旧增量等契约不变。
+- 新增 `options.tools_minimal=off|minimal|auto`（默认 off）与 `options.prefix_budget_tokens`（默认 9400，夹在 4000–32000）。`minimal` 只发送 bash/view/ls/glob/grep/write/edit/multiedit/todos/recall 十个核心工具；`auto` 仅在窗口 <64k 时启用。默认全量工具与 0.4.9 目录契约不变。
+- 前缀实测：默认全量 system+tool 为 9879 tokens（sys 3309 / tool 6570），超过 9400 预算；minimal 工具 schema 为 4156 tokens，较全量减少 2414 tokens（约 36.7%），且 recall 始终保留。
+- 128K/16B、单订阅、内存 SSE 写出基准（Windows amd64 / Go 1.26.4 / 200ms × 3）：60ms 合并 median 约 497.6ms；默认 30ms median 约 266.5ms；16ms median 约 374.2ms 且帧数最多。30ms 在本轮样本中取得较好吞吐/刷新频率折中，16ms 不设为默认。
+- 回归：`TestStreamUpdateIntervalEnvironmentAndBounds`、`TestLLMPolicyEnvironmentDefaultsAndValidation`、`TestMinimalToolSetConfiguration`、`TestFilterMinimalToolDefsPreservesOrderAndRecall`、`TestAgentTurnSendsMinimalToolset` 与既有全量工具目录测试通过。
+- 最终验证：服务端全量 `56.678s`、race `70.738s`、`go vet` 通过；`pnpm typecheck`、业务 JS 类型检查通过；构建器测试 `0.706s` 通过。`pnpm agent:build` 生成 Windows amd64 sidecar `14,950,400` 字节，SHA-256 `08538E3A1CACBCC61E2F4CF016EF9109448BB79387C0FB6C85677EB66D376CA3`。
+- 优化包：`desktop-go/build/bin/ADMX-perf-opt-windows-amd64/ADMX.exe`，31,813,632 字节，SHA-256 `462652F01771DAA56553D28AE82F3556EE7093AC96D48F8B1F81711A2675DB48`；同名 ZIP 13,108,154 字节，SHA-256 `EF70A0B7006C6EBA004B362CC4DE7BD534D65D449F74A62E23488F4E25A42DCA`。ZIP 根目录三文件，解压哈希一致。
+- 确切优化 EXE 合成实机通过：骨架 539.6ms、首推理 980.2ms、首正文 3.507s、第二段 4.647s，完成后推理仍可见。真实 `codely-basic` 复验通过：骨架 370.2ms、首推理 2.833s、完成 4.104s、指标 `2.6s→3.7s`；服务端 `pre_request_ms=10ms`、`first_reasoning_ms=2567ms`、`first_text_ms=3716ms`、`stream_outcome=complete`。
 
 ## 2026-12-05 交付复验
 

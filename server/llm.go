@@ -50,7 +50,9 @@ func NewLLMClient(baseURL, apiKey, model string) *LLMClient {
 		hc: &http.Client{
 			Timeout: 0, // 由调用方 ctx 控制
 			Transport: &http.Transport{
+				ForceAttemptHTTP2:     true,
 				MaxIdleConns:          4,
+				MaxIdleConnsPerHost:   4,
 				IdleConnTimeout:       90 * time.Second,
 				DisableCompression:    false,
 				MaxConnsPerHost:       4,

@@ -33,6 +33,10 @@ const emptyGroup = () => ({
   errors: new Map(),
   ttft: [],
   firstEvent: [],
+  preRequest: [],
+  firstReasoning: [],
+  firstTool: [],
+  firstText: [],
   gapMax: [],
   gapP95: [],
 });
@@ -45,6 +49,10 @@ const addStream = (group, record) => {
   for (const [key, target] of [
     ["ttft_ms", group.ttft],
     ["first_event_ms", group.firstEvent],
+    ["pre_request_ms", group.preRequest],
+    ["first_reasoning_ms", group.firstReasoning],
+    ["first_tool_ms", group.firstTool],
+    ["first_text_ms", group.firstText],
     ["event_gap_max_ms", group.gapMax],
     ["event_gap_p95_ms", group.gapP95],
   ]) {
@@ -60,6 +68,10 @@ const finishGroup = (group) => ({
   errors: Object.fromEntries([...group.errors].sort()),
   ttft_ms: distribution(group.ttft),
   first_event_ms: distribution(group.firstEvent),
+  pre_request_ms: distribution(group.preRequest),
+  first_reasoning_ms: distribution(group.firstReasoning),
+  first_tool_ms: distribution(group.firstTool),
+  first_text_ms: distribution(group.firstText),
   event_gap_max_ms: distribution(group.gapMax),
   event_gap_p95_ms: distribution(group.gapP95),
 });

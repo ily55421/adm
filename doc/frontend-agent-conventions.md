@@ -43,6 +43,10 @@
   - **原生显隐与错误恢复**：ResizeObserver、窗口/滚动和可见性事件合并同步布局，全局 sequence 拒绝迟到布局。切换工具页/工作区、离开 Agent、打开应用模态层或覆盖网页的菜单时隐藏原生视图，防止 Windows 子窗口盖住 DOM。普通元素操作错误保留网页与输入；报错后查询同一工作区状态恢复控件。导航加载状态由原生 NavigationId 事件配对，慢导航不以旧文档就绪冒充完成。
 
 - **助手回复卡片**：`render.js` 在实际助手正文上添加 `.agent-message-header`（助手标识、真实模型标签）与 `.agent-answer-content`；仅工具/思考消息标记 `.agent-activity-message`，继续使用原有可展开详情。新增外观节点不包裹 `[data-pk]`，part 必须仍直属 `.msg`，保证流式正文、工具参数与结果能原位更新，用户展开的 details 不因装饰节点丢失。
+- **稳定首屏骨架**：运行中的 assistant 收到 `created` 空消息时立即建立 `.agent-answer-skeleton` 卡片骨架并显示「正在推理/执行工具」，正文或推理/工具 part 到达后替换为真实内容；历史空消息不显示骨架。`scheduleRenderMessages` 仍用 rAF 合并，但同时保留 120ms 定时器兜底，避免 WebView2 后台/遮挡节流 rAF 时出现多秒空白；视图卸载取消待渲染任务。
+- **推理过程持续可见**：assistant 只要有 reasoning part 就默认保持展开，即使已经开始输出正文或已经完成；用户手动 toggle 的选择仍优先。骨架显示实时 elapsed，避免长 TTFT 等待看起来像界面卡死。
+- **SSE→DOM 首屏观测**：`sse.js` 用有界 `window.__adm_ssePerf` 记录每条 assistant 消息的 SSE 接收、Store 应用和 DOM 首屏时间，输出 `store_ms`、`render_ms`、`sse_to_dom_ms`；最多保留 32 个 pending 和 20 条 history，不记录正文或参数。该指标用于区分模型等待、Store 阻塞和渲染调度延迟。
+- **首推理/首正文指标**：性能栏的 TTFT 槽改为「推理→正文」，分别显示 `first_reasoning_ms` 与 `first_text_ms`；旧记录缺少分段字段时回退 `ttft_ms`。`pre_request_ms` 仍在 tooltip 中单独说明，不把前置准备耗时混入模型首输出。
 - **复制回复**：卡片底部 `.agent-message-copy` 在点击时先冲刷待发布的 Store 快照，再取当前消息的最新正文，兼容 `parts[].data.text` 和旧格式 `content`；复用 `clipboardWriteText` 的浏览器剪贴板与原生降级。只复制正文，不拼入工具输入/输出；错误走 `reportError`，成功反馈短暂显示「已复制」。
 - **发送按钮的图标与状态**：`updateSendButton` 只改独立文字节点和 SVG 图形，不再用 `textContent` 清空整个按钮；排队时仍为「取消排队」，当前运行时仍可发送插入，停止按钮独立显示，按钮无障碍名称随状态同步。
 - **工作区会话按目录恢复**（`session.js` + `workspace.js`）：`admx_last_session_by_workdir_v1` 以规范化目录路径记住每个目录上次打开的会话；切换时先恢复 Store 快照并立即切换 Rust 当前 workspace / 微信跟随会话，再异步拉取列表与消息。首次发送才创建会话；空目录在服务端成功返回空列表后保持“选择或创建会话”，不预建空记录。
@@ -75,6 +79,6 @@
 - 块内容使用 `.agent-markdown`，以正常空白排版；代码块单独 `white-space: pre` 并横向滚动，避免气泡的 `pre-wrap` 把 HTML 块间空白放大。缓存与 rAF/80ms 合并保留；Markdown 尾随写入改变高度后，自动跟随模式再次滚底，用户手动滚动、选区保护和隐藏页不受干扰。
 - **发布与渲染必须有序**：`renderMessages` 读取 `S.messages` 前调用 `store.flushMessageSnapshots()`，避免 `created` 先排渲染帧、`updated` 后排快照帧时读到旧消息且永不补绘。消息签名同时包含 WeakMap 对象版本；SSE/HTTP 以新对象替换消息后，即使正文、推理或工具参数长度相同也必须更新，不能只按长度跳过。
 - **SSE 监听先于连接**：先注册 `agent-sse-event` / `agent-sse-error`，再等待宿主订阅握手；缺少 `workspace_id` 的事件拒绝写 Store。宿主转发契约为 `{workspace_id, data: {type, payload}}`，工作区不能从当前选择猜测，后台消息只更新所属状态池。
-- **浏览器回归**：运行 `node scripts/agent-ui-regression.mjs`，打开输出的本地地址，在控制台执行 `await runAgentRedesignRegressions()`（包含原 `runAgentRegressions()`）；夹具使用真实业务模板、Store、SSE 与渲染模块和合成消息，覆盖同帧末次增量、等长替换、Markdown 尾段、选择保护、后台工作区隔离、侧栏/工具/更多操作，以及卡片 part 直属关系、复制最新正文/旧格式正文和工具详情节点复用。`showDesignPreview('light')` / `showDesignPreview('vscode')` 用于查看完整主题样例。不调用真实配置或模型，剪贴板检查使用模拟写入；该检查补充 Vue `pnpm typecheck`，后者不覆盖静态 ESM 的运行行为。
+- **浏览器回归**：运行 `node scripts/agent-ui-regression.mjs`，打开输出的本地地址，在控制台执行 `await runAgentRedesignRegressions()`（包含原 `runAgentRegressions()`）；夹具使用真实业务模板、Store、SSE 与渲染模块和合成消息，覆盖同帧末次增量、等长替换、Markdown 尾段、选择保护、后台工作区隔离、侧栏/工具/更多操作，以及卡片 part 直属关系、复制最新正文/旧格式正文和工具详情节点复用。新增稳定骨架、rAF 后台兜底与 `window.__adm_ssePerf` 首屏时序检查。`showDesignPreview('light')` / `showDesignPreview('vscode')` 用于查看完整主题样例。不调用真实配置或模型，剪贴板检查使用模拟写入；该检查补充 Vue `pnpm typecheck`，后者不覆盖静态 ESM 的运行行为。
 - **统计回归**：`node --test scripts/round-metrics.test.mjs` 覆盖完整/部分/缺失用量、真实零、加权速度与命中率、流式 TTFT、重载保持及旧历史估算；浏览器夹具补充记录行、折叠、历史消息重新加载、固定底栏的滚动位置、最新轮次映射和切会话清空检查。
 - **面板回归与性能测量**：夹具执行 `runAgentPluginRegressions()`，模拟 browser_workspace 状态事件与布局，覆盖多标签/历史/快捷键/显隐遮挡、迟到工作区与标签响应和工具错误恢复；mock 不替代 `desktop-go/browser_workspace_windows_test.go` 的真实 WebView2 集成与确切生产 EXE 的鼠标键盘操作。`runAgentRenderBenchmark()` 继续测量真实模板首次创建及 21 次末条更新。测试使用有界条件等待；包含点击的等待条件须先检查请求是否已发出，不能在等待 helper 二次求值时重复操作或把运行态误判为失败。

@@ -2116,7 +2116,7 @@ export const template = `
       <div class="agent-composer-footer">
         <span id="agent-composer-hint" hidden>${_t("Enter 发送 · Shift + Enter 换行")}</span>
         <div class="agent-performance-metrics" id="agent-performance-metrics" role="group" aria-label="${_t("当前轮性能")}">
-          <span class="agent-performance-metric" data-metric="ttft"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3-2M9 2h6M18 5l2-2"/></svg><span>TTFT</span><span class="msg-round-metric-value">—</span></span>
+          <span class="agent-performance-metric" data-metric="ttft"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3-2M9 2h6M18 5l2-2"/></svg><span>${_t("推理→正文")}</span><span class="msg-round-metric-value">—</span></span>
           <span class="agent-performance-metric" data-metric="speed"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg><span class="msg-round-metric-value">—</span></span>
           <span class="agent-performance-metric" data-metric="tokens"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v14c0 4 14 4 14 0V5M5 12c0 4 14 4 14 0"/></svg><span>Token</span><span class="msg-round-metric-value">—</span></span>
           <span class="agent-performance-metric" data-metric="cache"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 14h7"/></svg><span>${_t("缓存命中")}</span><span class="msg-round-metric-value">—</span></span>

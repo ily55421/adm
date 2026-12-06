@@ -198,6 +198,7 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	sessionID := msg.SessionID
 	ws := c.ws
 	turnTrace := "t_" + randUUID()
+	turnStartedAt := time.Now()
 	c.mu.Lock()
 	activeRuns := len(c.runs)
 	c.mu.Unlock()
@@ -301,8 +302,8 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	if sess.MessageCount <= 1 {
 		ws.refineTitleWithLLM(ctx, llm, sessionID, msg.Prompt, attNotes.infoBlock, func() { c.publishSession(sessionID) })
 	}
-	// Rail 3：主请求前发送归档查询改写请求（0.4.9 运行时契约）。
-	recallRewrite := ws.rewriteRecallQuery(ctx, llm, msg.Prompt, attNotes.notice)
+	// Rail 3：仅在有归档时发送查询改写请求，并受短超时约束，避免阻塞主请求。
+	recallRewrite := ws.rewriteRecallQuery(ctx, llm, sessionID, msg.Prompt, attNotes.notice)
 
 	// 工具（决策轮不注册工具）
 	var toolDefs []toolDef
@@ -311,6 +312,9 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 		toolDefs = append(toolDefs, ws.mcpToolDefs()...)
 		// 归档取回（压缩掉的上下文用 #N 找回）
 		toolDefs = append(toolDefs, bindCatalogue(ws.recallToolDef(), sel.Model))
+		if useMinimalToolSet(ws.config, modelInfo) {
+			toolDefs = filterMinimalToolDefs(toolDefs)
+		}
 		var llmTools []LLMTool
 		for _, t := range toolDefs {
 			llmTools = append(llmTools, LLMTool{Type: "function", Function: LLMToolDefFunc{
@@ -324,8 +328,9 @@ func (c *coordinator) runTurn(ctx context.Context, msg AgentMessage) {
 	// 固定前缀预算（与原版同形的诊断日志：prefix/tool/sys tokens）
 	sysTok := estimateTokens(systemPrompt)
 	toolTok := toolSchemaTokens(toolDefs)
-	if sysTok+toolTok > prefixBudgetTokens {
-		slog().Printf("agent: 固定前缀超预算 prefix_tokens=%d budget_tokens=%d tool_tokens=%d sys_tokens=%d tools=%d", sysTok+toolTok, prefixBudgetTokens, toolTok, sysTok, len(toolDefs))
+	prefixBudget := prefixBudgetTokensFor(ws.config)
+	if sysTok+toolTok > prefixBudget {
+		slog().Printf("agent: 固定前缀超预算 prefix_tokens=%d budget_tokens=%d tool_tokens=%d sys_tokens=%d tools=%d tools_minimal=%s", sysTok+toolTok, prefixBudget, toolTok, sysTok, len(toolDefs), toolsMinimalMode(ws.config))
 	}
 	var promptTok, completionTok int64
 
@@ -398,14 +403,30 @@ loop:
 		}
 
 		requestMetrics := newModelRequestMetrics(time.Now())
+		if step == 1 {
+			requestMetrics.setPreRequest(time.Since(turnStartedAt))
+		}
 		stepOpts := llmOpts
 		stepOpts.ToolsExecuted = toolsExecuted
 		stepOpts.OnStreamEnd = func(observation StreamObservation) {
 			requestMetrics.observeStream(observation)
 			metrics := requestMetrics.snapshot(time.Time{})
 			ttftMS, firstEventMS := int64(-1), int64(-1)
+			preRequestMS, firstReasoningMS, firstToolMS, firstTextMS := int64(-1), int64(-1), int64(-1), int64(-1)
 			if metrics.TTFTMS != nil {
 				ttftMS = int64(*metrics.TTFTMS)
+			}
+			if metrics.PreRequestMS != nil {
+				preRequestMS = int64(*metrics.PreRequestMS)
+			}
+			if metrics.FirstReasoningMS != nil {
+				firstReasoningMS = int64(*metrics.FirstReasoningMS)
+			}
+			if metrics.FirstToolMS != nil {
+				firstToolMS = int64(*metrics.FirstToolMS)
+			}
+			if metrics.FirstTextMS != nil {
+				firstTextMS = int64(*metrics.FirstTextMS)
 			}
 			if observation.FirstEventMS != nil {
 				firstEventMS = *observation.FirstEventMS
@@ -414,7 +435,7 @@ loop:
 			if observation.StreamOutcome != "complete" || observation.ErrorKind != "" {
 				level = "WARN"
 			}
-			slog().Printf("%s llm.stream: request finished evt=llm.stream.finish session_id=%s run_id=%s message_id=%s model=%s provider=%s ttft_ms=%d first_event_ms=%d terminal_signal=%s stream_outcome=%s error_kind=%s event_gap_max_ms=%d event_gap_p95_ms=%d idle_timeout_enabled=%v", level, sessionID, msg.RunID, assistantMsg.ID, sel.Model, sel.Provider, ttftMS, firstEventMS, observation.TerminalSignal, observation.StreamOutcome, observation.ErrorKind, observation.EventGapMaxMS, observation.EventGapP95MS, observation.IdleTimeoutEnabled)
+			slog().Printf("%s llm.stream: request finished evt=llm.stream.finish session_id=%s run_id=%s message_id=%s model=%s provider=%s pre_request_ms=%d ttft_ms=%d first_reasoning_ms=%d first_tool_ms=%d first_text_ms=%d first_event_ms=%d terminal_signal=%s stream_outcome=%s error_kind=%s event_gap_max_ms=%d event_gap_p95_ms=%d idle_timeout_enabled=%v", level, sessionID, msg.RunID, assistantMsg.ID, sel.Model, sel.Provider, preRequestMS, ttftMS, firstReasoningMS, firstToolMS, firstTextMS, firstEventMS, observation.TerminalSignal, observation.StreamOutcome, observation.ErrorKind, observation.EventGapMaxMS, observation.EventGapP95MS, observation.IdleTimeoutEnabled)
 		}
 		stepOpts.OnRetry = func(cause error) error {
 			// 此时尚无正文/推理/工具增量；准备占位、落盘失败记录后才重放。

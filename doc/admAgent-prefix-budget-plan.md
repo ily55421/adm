@@ -1,6 +1,6 @@
 # admAgent 固定前缀瘦身与预算守卫 — 开发计划（待审核）
 
-> 状态：**P0 + P1 已落地**（T1/T2/T3/T4/T5/T6，见文末「实施结果」）；P2 分档、P3 MCP 延迟未做，留待实测数据决定
+> 状态：**P0 + P1 已落地**（T1/T2/T3/T4/T5/T6，见文末「实施结果」）；**P2 已落地为可配置最小工具集**（`options.tools_minimal=off|minimal|auto`，默认 off）；P3 MCP 延迟未做，留待实测数据决定
 > 范围：`admAgent/` 服务端（系统提示词 + 工具目录 + eval），不涉及桌面端 `src/`、`src-tauri/`
 > 关联文档：[`admAgent-server.md`](admAgent-server.md)（系统提示词预算与提示词缓存）、[`admAgent-eval-harness-plan.md`](admAgent-eval-harness-plan.md)
 > 背景：参考 Anthropic《Building agents: When to fold subagents into your main agent loop》的结论——先量化、一次只改一处、只保留站得住的改动；不要为了"架构正确"引入新机制。
@@ -153,7 +153,7 @@
 | T4 | `internal/agent/prefix_budget_test.go`：走生产 `coordinator.buildTools` + `prompt.Build`，断言总前缀 ≤ 预算、单工具 ≤ 1500 tok、工具数 ≤ 32 |
 | T5 | `Loop step request` 增 `tool_tokens` / `sys_tokens`（复用已算出的两个量，不再重复计算 schema）；`coordinator.run` 在 `readyWg.Wait()` 后超预算 `slog.Warn`（`prefixWarnOnce` 每次构建只打一次） |
 | T6 | `eval.RunResult` 增 `prefix_tokens` / `tool_count`；来源是可选接口 `eval.PrefixReporter`（`workspace.AppWorkspace.PrefixStats` → `coordinator.PrefixStats` → `sessionAgent.PrefixStats`）。**没有**把它们加进 `agent.Coordinator` / `workspace.Workspace` 接口：那会逼 6 个测试 stub 各写一份实现；报告与基线都记录这两个字段，但**不参与判定** |
-| P2/P3 | 未做。前缀已降到 8.9k，按窗口分档（T7）和 MCP 延迟（T8）都应该先有 eval 数据再决定 |
+| P2/P3 | P2 已落地为 `options.tools_minimal`：`off`（默认）/`minimal`/`auto`，`auto` 仅在窗口 <64k 时启用；核心集为 bash/view/edit/multiedit/write/grep/glob/ls/todos/recall，保持目录顺序并始终保留 recall。P3 MCP 延迟仍未做。 |
 
 **待审核决策点的选择**：① PR 流程并入 `git-commit` skill（不新建 skill）；② `<project_structure>` 做成配置项 `options.project_tree_depth`（默认 2），保留回退手段；③ P2 阈值与核心集未定（未做）；④ 本轮直接实施。
 

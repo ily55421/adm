@@ -1115,6 +1115,15 @@ POST /v1/workspaces/{id}/config/set
 
 **响应**：`200 OK`（无响应体）
 
+**性能相关配置键**：
+
+| key | 可选值 | 默认 | 说明 |
+|-----|--------|------|------|
+| `options.tools_minimal` | `off` / `minimal` / `auto`；也接受布尔 | `off` | `minimal` 只发送十个核心工具；`auto` 仅在模型窗口 <64k 时启用；布尔 true/false 等价 minimal/off |
+| `options.prefix_budget_tokens` | 4000–32000 整数 | 9400 | 固定前缀告警预算，不改变默认全量工具目录 |
+
+`minimal` 核心集固定为 `bash/view/ls/glob/grep/write/edit/multiedit/todos/recall`，保持原目录顺序；MCP 与扩展工具不发送。`recall` 始终保留，避免压缩上下文无法取回。
+
 ---
 
 ### 5.2 移除配置字段
@@ -1859,6 +1868,10 @@ interface ModelMetrics {
   finished_at_ms?: number;
   ttft_ms?: number;
   generation_ms?: number;
+  pre_request_ms?: number;
+  first_reasoning_ms?: number;
+  first_tool_ms?: number;
+  first_text_ms?: number;
   prompt_tokens?: number;
   completion_tokens?: number;
   cached_prompt_tokens?: number;
@@ -1874,7 +1887,7 @@ interface ModelMetrics {
 
 **FinishReason 取值**：兼容旧 `end_turn`、`max_tokens`、`tool_use`、`canceled`、`error`、`unknown`；ADMX 源码正常文本为 `stop`，输出预算终止为 `length`。`superseded:true` 表示无输出自动重试前保留的失败尝试，仅供历史审计，不进入模型/压缩上下文。
 
-**模型性能与用量**：流式阶段的 `model_metrics` 临时附在首个正文/推理/工具调用 part 上，供 TTFT 即时显示；请求结束后仅保留在 finish part 中，并随原有 parts JSON 持久化。零值是有效观测，缺失不等于零；输入/输出和缓存量来自模型接口，不用会话累计值或文本估算替代。TTFT 从主模型请求开始到首个正文、思考或工具名称/参数增量，`generation_ms` 从该增量到流结束；协议 ID / role / finish 不算首字。多个请求按各自记录汇总，标题等辅助调用不纳入。
+**模型性能与用量**：流式阶段的 `model_metrics` 临时附在首个正文/推理/工具调用 part 上，供 TTFT 即时显示；请求结束后仅保留在 finish part 中，并随原有 parts JSON 持久化。零值是有效观测，缺失不等于零；输入/输出和缓存量来自模型接口，不用会话累计值或文本估算替代。TTFT 从主模型请求开始到首个正文、思考或工具名称/参数增量，`generation_ms` 从该增量到流结束；协议 ID / role / finish 不算首字。`pre_request_ms` 记录本轮首个主请求开始前的准备耗时，`first_reasoning_ms` / `first_tool_ms` / `first_text_ms` 分别记录三类首个可见增量的相对时间，用于区分“模型未输出”和“前端未渲染”。桌面性能栏将前两项显示为「推理→正文」，旧记录缺少分段字段时回退 TTFT。多个请求按各自记录汇总，标题等辅助调用不纳入。
 
 ### PermissionRequest 结构
 

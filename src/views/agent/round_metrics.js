@@ -76,6 +76,10 @@ function messageMetrics(message) {
   });
   var measured = recorded && message.role === "assistant" ? {
     ttftMs: measuredNumber(recorded.ttft_ms),
+    preRequestMs: measuredNumber(recorded.pre_request_ms),
+    firstReasoningMs: measuredNumber(recorded.first_reasoning_ms),
+    firstToolMs: measuredNumber(recorded.first_tool_ms),
+    firstTextMs: measuredNumber(recorded.first_text_ms),
     generationMs: measuredNumber(recorded.generation_ms),
     promptTokens: measuredTokens(recorded.prompt_tokens),
     completionTokens: measuredTokens(recorded.completion_tokens),
@@ -98,6 +102,7 @@ export function collectRoundMetrics(items, running, now = Date.now()) {
   var promptTokens = 0, completionTokens = 0, cachedPromptTokens = 0;
   var usageRequests = 0, speedRequests = 0, cacheRequests = 0, generationMs = 0;
   var ttftMs = null;
+  var preRequestMs = null, firstReasoningMs = null, firstToolMs = null, firstTextMs = null;
   var hasReply = false;
   items.forEach(function(message) {
     if (!message || typeof message !== "object" || message._temp || message._error || message.role === "error") return;
@@ -106,7 +111,13 @@ export function collectRoundMetrics(items, running, now = Date.now()) {
     tools += metrics.tools;
     if (metrics.requests) {
       var measured = metrics.measured;
-      if (requests === 0 && measured) ttftMs = measured.ttftMs;
+      if (requests === 0 && measured) {
+        ttftMs = measured.ttftMs;
+        preRequestMs = measured.preRequestMs;
+        firstReasoningMs = measured.firstReasoningMs;
+        firstToolMs = measured.firstToolMs;
+        firstTextMs = measured.firstTextMs;
+      }
       requests++;
       if (measured && measured.promptTokens !== null && measured.completionTokens !== null) {
         usageRequests++;
@@ -132,6 +143,10 @@ export function collectRoundMetrics(items, running, now = Date.now()) {
     startedAt: startedAt, endedAt: running ? 0 : endedAt, tokens: tokens, tools: tools, requests: requests,
     durationMs: startedAt && (running || endedAt) ? Math.max(0, (running ? now : endedAt) - startedAt) : null,
     ttftMs: ttftMs,
+    preRequestMs: preRequestMs,
+    firstReasoningMs: firstReasoningMs,
+    firstToolMs: firstToolMs,
+    firstTextMs: firstTextMs,
     actualTokens: usageRequests > 0 ? promptTokens + completionTokens : null,
     usageComplete: requests > 0 && usageRequests === requests,
     usageRequests: usageRequests, promptTokens: promptTokens, completionTokens: completionTokens,

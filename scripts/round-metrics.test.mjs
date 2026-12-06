@@ -7,11 +7,15 @@ function assistant(id, metrics, extra = {}) {
   return { id, role: "assistant", created_at: 1700000001, updated_at: 1700000003,
     parts: [{ type: "text", data: { text: "答复" } }, { type: "finish", data: { reason: "stop", ...(metrics ? { model_metrics: metrics } : {}) } }], ...extra };
 }
-const measured = { ttft_ms: 1300, generation_ms: 1000, prompt_tokens: 1000, completion_tokens: 186, cached_prompt_tokens: 950 };
+const measured = { ttft_ms: 1300, pre_request_ms: 40, first_reasoning_ms: 1300, first_tool_ms: -1, first_text_ms: 1800, generation_ms: 1000, prompt_tokens: 1000, completion_tokens: 186, cached_prompt_tokens: 950 };
 
 test("实际用量、TTFT、速度与缓存率从保存的消息读取", () => {
   const result = collectRoundMetrics([user, assistant("a", measured)], false);
   assert.equal(result.ttftMs, 1300);
+  assert.equal(result.preRequestMs, 40);
+  assert.equal(result.firstReasoningMs, 1300);
+  assert.equal(result.firstToolMs, null);
+  assert.equal(result.firstTextMs, 1800);
   assert.equal(result.actualTokens, 1186);
   assert.equal(result.usageComplete, true);
   assert.equal(result.tokensPerSecond, 186);

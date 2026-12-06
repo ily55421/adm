@@ -35,6 +35,7 @@ func readModelMetrics(t *testing.T, message Message) modelMetricsSnapshot {
 func TestModelMetricsLiveAndFinishedSnapshot(t *testing.T) {
 	started := time.Unix(1700000000, 0)
 	metrics := newModelRequestMetrics(started)
+	metrics.setPreRequest(9 * time.Second)
 	metrics.observe(StreamDelta{ToolID: "call"}, started.Add(100*time.Millisecond))
 	if metrics.snapshot(time.Time{}).TTFTMS != nil {
 		t.Fatal("协议 ID 被当成首字")
@@ -48,10 +49,29 @@ func TestModelMetricsLiveAndFinishedSnapshot(t *testing.T) {
 	if len(message.Parts) != 1 || live.TTFTMS == nil || *live.TTFTMS != 1300 || live.GenerationMS != nil {
 		t.Fatalf("流式指标错误: %+v", live)
 	}
+	if live.PreRequestMS == nil || *live.PreRequestMS != 9000 || live.FirstReasoningMS == nil || *live.FirstReasoningMS != 1300 || live.FirstToolMS != nil || live.FirstTextMS != nil {
+		t.Fatalf("分段时序指标错误: %+v", live)
+	}
 	metrics.appendFinish(&message, "stop", started.Add(2300*time.Millisecond))
 	finished := readModelMetrics(t, message)
 	if len(message.Parts) != 2 || message.Parts[0].Data["model_metrics"] != nil || finished.GenerationMS == nil || *finished.GenerationMS != 1000 || *finished.CompletionTokens != 186 || *finished.CachedPromptTokens != 950 {
 		t.Fatalf("最终指标错误或重复保存: %+v", finished)
+	}
+}
+
+func TestModelMetricsSegmentTiming(t *testing.T) {
+	started := time.Unix(1700000000, 0)
+	metrics := newModelRequestMetrics(started)
+	metrics.setPreRequest(9 * time.Second)
+	metrics.observe(StreamDelta{Reasoning: "思考"}, started.Add(time.Second))
+	metrics.observe(StreamDelta{ToolName: "view"}, started.Add(1200*time.Millisecond))
+	metrics.observe(StreamDelta{Content: "正文"}, started.Add(2*time.Second))
+	got := metrics.snapshot(started.Add(3 * time.Second))
+	if got.TTFTMS == nil || *got.TTFTMS != 1000 || got.PreRequestMS == nil || *got.PreRequestMS != 9000 {
+		t.Fatalf("TTFT/前置耗时错误: %+v", got)
+	}
+	if got.FirstReasoningMS == nil || *got.FirstReasoningMS != 1000 || got.FirstToolMS == nil || *got.FirstToolMS != 1200 || got.FirstTextMS == nil || *got.FirstTextMS != 2000 {
+		t.Fatalf("首推理/首工具/首正文时序错误: %+v", got)
 	}
 }
 

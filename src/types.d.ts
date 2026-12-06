@@ -18,11 +18,32 @@ declare global {
     follow: boolean;
   }
 
+  interface AdmSsePerfEntry {
+    messageId: string;
+    receivedAt: number;
+    storeAppliedAt: number;
+    storeMs: number;
+    domAt: number | null;
+    renderDelayMs: number | null;
+    sseToDomMs: number | null;
+    timeout: boolean;
+    observer?: MutationObserver;
+    timer?: number;
+  }
+
+  interface AdmSsePerf {
+    last: AdmSsePerfEntry | null;
+    history: AdmSsePerfEntry[];
+    pending: Map<string, AdmSsePerfEntry>;
+  }
+
   interface Window {
     /** Tauri invoke（index.html 初始化时暴露给所有视图模块） */
     __adm_invoke: (cmd: string, args?: Record<string, unknown>) => Promise<any>;
     /** Tauri event.listen（返回 unlisten 函数的 Promise） */
     __adm_listen: (event: string, handler: (event: { payload: any }) => void) => Promise<() => void>;
+    /** SSE 接收、Store 应用与 DOM 首屏的有界时序观测 */
+    __adm_ssePerf: AdmSsePerf;
     /** 跨视图共享状态（systemInfo / runningModelId / modelList 等） */
     __adm_state: {
       systemInfo: any;

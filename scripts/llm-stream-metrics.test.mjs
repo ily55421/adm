@@ -13,6 +13,10 @@ test("stream metrics aggregate bounded fields without identifiers", () => {
       provider: "provider-a",
       ttft_ms: 100,
       first_event_ms: 80,
+      pre_request_ms: 9000,
+      first_reasoning_ms: 100,
+      first_tool_ms: -1,
+      first_text_ms: 300,
       event_gap_max_ms: 1000,
       event_gap_p95_ms: 900,
       terminal_signal: "done",
@@ -46,6 +50,10 @@ test("stream metrics aggregate bounded fields without identifiers", () => {
   assert.equal(result.overall.ttft_ms.p95, 300);
   assert.equal(result.overall.ttft_ms.max, 300);
   assert.equal(result.overall.first_event_ms.p99, 250);
+  assert.equal(result.overall.pre_request_ms.max, 9000);
+  assert.equal(result.overall.first_reasoning_ms.max, 100);
+  assert.equal(result.overall.first_tool_ms.count, 0);
+  assert.equal(result.overall.first_text_ms.max, 300);
   assert.equal(result.by_provider["provider-a"].streams, 2);
   assert.equal(result.by_model["model-a"].streams, 2);
   assert.equal(result.active_runs.max, 4);

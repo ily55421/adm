@@ -670,6 +670,17 @@ type StoredMessage struct {
 	IsCompressed bool
 }
 
+// HasRecallArchive 报告会话是否存在可供被动召回的压缩历史。
+// 查询只检查元数据，不加载归档正文；无归档时无需为 Rail 3 改写调用模型。
+func (s *Store) HasRecallArchive(sessionID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM messages
+		WHERE session_id = ? AND is_compressed = 1 AND is_summary_message = 0
+	)`, sessionID).Scan(&exists)
+	return exists, err
+}
+
 // ListMessagesMeta 按创建顺序返回会话全部消息，并带上 is_summary_message / is_compressed。
 func (s *Store) ListMessagesMeta(sessionID string) ([]StoredMessage, error) {
 	rows, err := s.db.Query(`SELECT id, session_id, role, parts, model, provider, created_at, updated_at, is_summary_message, is_compressed

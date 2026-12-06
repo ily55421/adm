@@ -244,6 +244,9 @@ export const redesignStyles = `
   .agent-root :is(.agent-assistant-avatar,.agent-message-copy) svg { stroke-linecap: round; stroke-linejoin: round; }
   .agent-root .agent-message-copy:hover { color: var(--c-text-hi); background: var(--c-raise-2); }
   .agent-root .agent-activity-message { font-size: 12px; }
+  .agent-root .agent-answer-skeleton { display: flex; align-items: center; gap: 8px; min-height: 52px; color: var(--c-text-3); font-size: 12px; }
+  .agent-root .agent-skeleton-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--c-accent); animation: agent-skeleton-pulse 1.2s ease-in-out infinite; }
+  @keyframes agent-skeleton-pulse { 0%, 100% { opacity: .35; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
   .agent-root .agent-markdown { font-size: inherit; line-height: 1.8; }
   .agent-root .agent-markdown :is(h1,h2,h3) { font-weight: 650; letter-spacing: -.02em; }
   .agent-root .agent-markdown p { margin-bottom: 14px; }

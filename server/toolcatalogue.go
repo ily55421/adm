@@ -79,7 +79,78 @@ func bindCatalogue(d toolDef, model string) toolDef {
 
 // prefixBudgetTokens 是原版的固定请求前缀预算（system prompt + 工具 schema）。
 // 0.4.9 同场景实测前缀约 9927 tokens，仍保持 9400 预算并记录告警。
-const prefixBudgetTokens = 9400
+const prefixBudgetTokens int64 = 9400
+
+const (
+	minPrefixBudgetTokens int64 = 4000
+	maxPrefixBudgetTokens int64 = 32000
+	minimalToolWindow     int64 = 64 * 1024
+)
+
+var minimalToolNames = map[string]struct{}{
+	"bash": {}, "view": {}, "ls": {}, "glob": {}, "grep": {},
+	"write": {}, "edit": {}, "multiedit": {}, "todos": {}, "recall": {},
+}
+
+func prefixBudgetTokensFor(cs *ConfigStore) int64 {
+	if cs == nil {
+		return prefixBudgetTokens
+	}
+	value := cs.OptionsInt("prefix_budget_tokens", prefixBudgetTokens)
+	if value < minPrefixBudgetTokens {
+		return minPrefixBudgetTokens
+	}
+	if value > maxPrefixBudgetTokens {
+		return maxPrefixBudgetTokens
+	}
+	return value
+}
+
+func toolsMinimalMode(cs *ConfigStore) string {
+	if cs == nil {
+		return "off"
+	}
+	options, _ := cs.Merged()["options"].(map[string]any)
+	switch value := options["tools_minimal"].(type) {
+	case bool:
+		if value {
+			return "minimal"
+		}
+		return "off"
+	case string:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "minimal", "on", "true":
+			return "minimal"
+		case "auto":
+			return "auto"
+		default:
+			return "off"
+		}
+	default:
+		return "off"
+	}
+}
+
+func useMinimalToolSet(cs *ConfigStore, modelInfo ModelInfo) bool {
+	switch toolsMinimalMode(cs) {
+	case "minimal":
+		return true
+	case "auto":
+		return modelInfo.ContextWindow > 0 && modelInfo.ContextWindow < minimalToolWindow
+	default:
+		return false
+	}
+}
+
+func filterMinimalToolDefs(defs []toolDef) []toolDef {
+	out := make([]toolDef, 0, len(minimalToolNames))
+	for _, def := range defs {
+		if _, ok := minimalToolNames[def.Name]; ok {
+			out = append(out, def)
+		}
+	}
+	return out
+}
 
 // toolSchemaTokens 估算工具目录的 token 开销（名字 + 描述 + 参数 schema）。
 func toolSchemaTokens(defs []toolDef) int64 {
